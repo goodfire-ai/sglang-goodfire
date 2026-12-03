@@ -159,6 +159,10 @@ class PoolName(str, Enum):
     DRAFT_INDEXER = "draft_indexer"
     DRAFT_SWA = "draft_swa"
 
+    # Probe output score rows (per KV slot) and fold-state checkpoints (per Mamba/page slot).
+    PROBE = "probe"
+    PROBE_CKPT = "probe_ckpt"
+
     def __str__(self) -> str:
         return self.value
 

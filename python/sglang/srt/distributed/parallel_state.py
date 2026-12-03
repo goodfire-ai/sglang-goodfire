@@ -139,6 +139,16 @@ class P2PWork:
             self.work.wait()
 
 
+# Keys carrying this prefix exist only on a subset of TP ranks (e.g. rank 0
+# probe projections/scores) and must travel over per-rank PP P2P without
+# entering the TP all-gather collective.
+PP_RANK_LOCAL_KEY_PREFIX = "__pp_rank_local__."
+
+
+def _is_rank_local_pp_key(key: Any) -> bool:
+    return isinstance(key, str) and key.startswith(PP_RANK_LOCAL_KEY_PREFIX)
+
+
 def _split_tensor_dict(
     tensor_dict: Dict[str, Union[torch.Tensor, Any]],
 ) -> Tuple[List[Tuple[str, Any]], List[torch.Tensor]]:
@@ -1821,13 +1831,20 @@ class GroupCoordinator:
         send_func = torch.distributed.isend if async_send else torch.distributed.send
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
 
-        for tensor in tensor_list:
+        tensor_keys = [
+            key for key, value in metadata_list if isinstance(value, TensorMetadata)
+        ]
+        for key, tensor in zip(tensor_keys, tensor_list, strict=True):
             if tensor.numel() == 0:
                 # Skip sending empty tensors.
                 continue
 
             # send-allgather: send only a slice, then do allgather.
-            if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
+            if (
+                all_gather_group is not None
+                and not _is_rank_local_pp_key(key)
+                and tensor.numel() % all_gather_size == 0
+            ):
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
             comm_group = metadata_group if tensor.is_cpu else group
@@ -1873,6 +1890,7 @@ class GroupCoordinator:
                 # send-allgather: send only a slice, then do allgather.
                 use_all_gather = (
                     all_gather_group is not None
+                    and not _is_rank_local_pp_key(key)
                     and tensor.numel() % all_gather_size == 0
                 )
 
@@ -1992,6 +2010,7 @@ class GroupCoordinator:
 
                 use_all_gather = (
                     recv_all_gather_group is not None
+                    and not _is_rank_local_pp_key(key)
                     and tensor.numel() % recv_all_gather_group.world_size == 0
                 )
                 orig_shape = None
@@ -2015,12 +2034,16 @@ class GroupCoordinator:
                 recv_tensor_dict[key] = value
 
         # Add send ops
-        for tensor in send_tensor_list:
+        send_tensor_keys = [
+            key for key, value in send_metadata_list if isinstance(value, TensorMetadata)
+        ]
+        for key, tensor in zip(send_tensor_keys, send_tensor_list, strict=True):
             if tensor.numel() == 0:
                 continue
             send_t = tensor
             if (
                 send_all_gather_group is not None
+                and not _is_rank_local_pp_key(key)
                 and send_t.numel() % send_all_gather_group.world_size == 0
             ):
                 send_t = send_t.reshape(send_all_gather_group.world_size, -1)[

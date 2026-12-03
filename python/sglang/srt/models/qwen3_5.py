@@ -16,7 +16,7 @@
 
 import logging
 from functools import lru_cache
-from typing import Iterable, Optional, Set, Tuple, Union
+from typing import Callable, Iterable, Optional, Set, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -49,6 +49,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_processor, get_rope_config
+from sglang.srt.layers.activation_tap import TapPoint, mixer_input_tap
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -1185,6 +1186,9 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
                 (ffn, self.post_attention_layernorm, {"fusions": boundary_fusions}),
             )
+        self.mixer_input_tap = mixer_input_tap(
+            prefix=prefix, hidden_size=config.hidden_size
+        )
 
     def forward(
         self,
@@ -1197,11 +1201,14 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             hidden_states,
             forward_batch,
             capture_gathered=kwargs.get("captured_last_layer_outputs", None),
+            capture=kwargs.get("capture_output"),
         )
 
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
+            # the input norm's output, complete on every attention-TP rank
+            self.mixer_input_tap.capture(hs)
             hidden_states = self.linear_attn(
                 hidden_states,
                 forward_batch,
@@ -1417,6 +1424,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
                 (ffn, self.post_attention_layernorm, {"fusions": boundary_fusions}),
             )
+        self.mixer_input_tap = mixer_input_tap(
+            prefix=prefix, hidden_size=config.hidden_size
+        )
 
         self.alt_stream = alt_stream
 
@@ -1645,17 +1655,21 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+        capture_output: Optional[Callable] = None,
         **kwargs,
     ):
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
             capture_gathered=captured_last_layer_outputs,
+            capture=capture_output,
         )
 
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
+            # the input norm's output, complete on every attention-TP rank
+            self.mixer_input_tap.capture(hs)
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
@@ -1695,6 +1709,13 @@ QWEN3_5_KV_SCALE_MAPPER = WeightsMapper(
         ".self_attn.v_scale": ".attn.v_scale",
     },
 )
+
+
+def layer_output_taps(layers_prefix: str, hidden_size: int, layers) -> nn.ModuleList:
+    return nn.ModuleList(
+        TapPoint(site=f"{layers_prefix}.{n}@output", hidden_size=hidden_size)
+        for n in layers
+    )
 
 
 class Qwen3_5ForCausalLM(nn.Module):
@@ -1855,6 +1876,24 @@ class Qwen3_5ForCausalLM(nn.Module):
             self.norm = PPMissingLayer()
 
         self.layers_to_capture = []
+        # model.layers.N taps read layer N's output, which the stage running the next
+        # layer's input boundary (or the final norm) completes
+        self._first_output_tap = max(self._start_layer - 1, 0)
+        self.layer_output_taps = layer_output_taps(
+            f"{prefix}.layers",
+            config.hidden_size,
+            range(
+                self._first_output_tap,
+                self._end_layer - (0 if self.pp_group.is_last_rank else 1),
+            ),
+        )
+
+    def _layer_output_capture(self, layer_idx: int) -> Optional[Callable]:
+        i = layer_idx - self._first_output_tap
+        if not 0 <= i < len(self.layer_output_taps):
+            return None
+        tap = self.layer_output_taps[i]
+        return (lambda value, owned=False: tap.capture(value)) if tap.active else None
 
     def _build_embed_tokens(self, config: Qwen3_5TextConfig) -> nn.Module:
         """Embedding sharding hook for models reusing this backbone."""
@@ -1957,6 +1996,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                     captured_last_layer_outputs=aux_hidden_states
                     if getattr(layer, "_is_layer_to_capture", False)
                     else None,
+                    capture_output=self._layer_output_capture(layer_idx - 1),
                 )
 
             # Process deepstack embeddings if provided
@@ -1979,6 +2019,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states,
             forward_batch,
             self.norm,
+            capture=self._layer_output_capture(self._end_layer - 1),
             finalize_norm=self.flashinfer_mnnvl_cutedsl_fusion,
             skip_empty=True,
         )

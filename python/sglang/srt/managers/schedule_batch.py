@@ -65,6 +65,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -91,6 +92,7 @@ from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
+from sglang.srt.layers.probe_types import ProbeIdentity
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.managers.req_types import (
@@ -439,6 +441,14 @@ class ReqKvInfo:
         self.kv_committed_len = 0
 
 
+def _prefix_token_ids(token_ids: Sequence[int], length: int) -> torch.Tensor:
+    """An int64 CPU tensor owning a copy of ``token_ids[:length]``."""
+    prefix = token_ids[:length]
+    if isinstance(prefix, array) and prefix.typecode == "q":
+        return torch.frombuffer(prefix, dtype=torch.int64).clone()
+    return torch.tensor(prefix, dtype=torch.int64)
+
+
 class Req(ReqDllmMixin):
     """The input and output status of a request."""
 
@@ -468,6 +478,10 @@ class Req(ReqDllmMixin):
         custom_logit_processor: Optional[str] = None,
         require_reasoning: bool = False,
         return_hidden_states: ReturnHiddenStatesMode = False,
+        return_probe_scores: bool = False,
+        return_prompt_probe_scores: bool = True,
+        reduce_prompt_probe_scores: bool = False,
+        mmp_monitor_names: Optional[List[str]] = None,
         return_routed_experts: bool = False,
         routed_experts_start_len: int = 0,
         return_indexer_topk: bool = False,
@@ -585,6 +599,28 @@ class Req(ReqDllmMixin):
         self.return_hidden_states_mode = get_return_hidden_states_mode(
             return_hidden_states
         )
+        # whether the response carries probe scores, and with them the prompt's.
+        self.return_probe_scores = return_probe_scores
+        self.return_prompt_probe_scores = return_prompt_probe_scores
+        self.reduce_prompt_probe_scores = reduce_prompt_probe_scores
+        self.mmp_monitor_names: Optional[Tuple[str, ...]] = (
+            tuple(mmp_monitor_names) if mmp_monitor_names else None
+        )
+        # PD decode: precomputed prompt monitoring payload unpacked from MetadataBuffers.
+        self.probe_prompt_events: Optional[Dict[str, Any]] = None
+        self.sent_probe_prompt_events: bool = False
+        # PD prefill: post-prefill (state_cpu, prefix_len, last_token_id, prompt_events, fired).
+        self._probe_handoff: Optional[tuple] = None
+        # length of the KV prefix this request's last radix match reused, whose
+        # reused KV prefix length whose checkpoint the next extend loads; 0 once taken.
+        self.probe_prefix_len = 0
+        # Contiguous [k, P] float32 chunks; prompt holds a single [1, P] running
+        # masked max when reduce_prompt_probe_scores is True.
+        self.prompt_probe_scores: List[np.ndarray] = []
+        self.prompt_probe_scores_len: int = 0
+        self.probe_scores: List[np.ndarray] = []
+        self.probe_scores_len: int = 0
+        self.probe_identity: Optional[ProbeIdentity] = None
 
         # Extra key for caller-defined request classification.
         if lora_id is not None:
@@ -706,6 +742,11 @@ class Req(ReqDllmMixin):
         # TODO (Byron): send_output_token_logprobs_offset and send_token_offset can be different in disaggregation mode
         # because the decode server does not have the first output token logprobs
         self.send_output_token_logprobs_offset: int = 0
+        # probe rows already streamed; each output carries only the rows since.
+        self.send_prompt_probe_rows_offset: int = 0
+        self.send_probe_rows_offset: int = 0
+        self._send_probe_chunk_idx: int = 0
+        self._send_probe_chunk_off: int = 0
 
         # Logprobs (arguments)
         self.return_logprob = return_logprob
@@ -1150,6 +1191,63 @@ class Req(ReqDllmMixin):
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
 
+    def _reset_probe_prefix_state(self) -> None:
+        """Drop the prompt rows a prefix gather rebuilds; output rows survive so a
+        re-prefill can deduplicate against them."""
+        if self.probe_identity is None:
+            return
+        self.prompt_probe_scores = []
+        self.prompt_probe_scores_len = 0
+
+    def extend_probe_prefix(self, loaded_len: int) -> None:
+        """Extend the reused probe prefix with a HiCache load-back: each slot's
+        output score and checkpoint load with its KV."""
+        if self.probe_identity is None:
+            return
+        self.probe_prefix_len += loaded_len
+
+    def take_probe_prefix_hit(self) -> Optional[ProbePrefixHit]:
+        """Reused prefix metadata for the next extend, once; None when it reuses
+        nothing. Token IDs are included only when scalar prompt/retracted scores
+        must be gathered from ProbeOutputScores."""
+        length = self.probe_prefix_len
+        if not length:
+            return None
+        if length != self.prefix_len:
+            raise RuntimeError(
+                f"req {self.rid}: probe prefix hit of {length} tokens but the extend "
+                f"reuses {self.prefix_len}"
+            )
+        self.probe_prefix_len = 0
+        last_token_id = int(self.full_untruncated_fill_ids[length - 1])
+        prompt_len = len(self.origin_input_ids)
+        need_prompt = self.return_prompt_probe_scores and (
+            self.prompt_probe_scores_len < min(length, prompt_len)
+        )
+        need_output = self.return_probe_scores and (
+            length > prompt_len + self.probe_scores_len
+        )
+        gather_ids = (
+            _prefix_token_ids(self.full_untruncated_fill_ids, length)
+            if (need_prompt or need_output)
+            else None
+        )
+        return ProbePrefixHit(
+            length=length,
+            last_token_id=last_token_id,
+            gather_token_ids=gather_ids,
+        )
+
+    def bind_probe_identity(self, identity: ProbeIdentity) -> None:
+        """Tag this request with the live probe pack and namespace its KV."""
+        self.probe_identity = identity
+        frag = identity.extra_key_fragment
+        self.extra_key = f"{self.extra_key}|{frag}" if self.extra_key else frag
+        self.prompt_probe_scores = []
+        self.prompt_probe_scores_len = 0
+        self.probe_scores = []
+        self.probe_scores_len = 0
+
     def refresh_fill_ids(self) -> None:
         """Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
         appending only the new output tokens.
@@ -1222,6 +1320,11 @@ class Req(ReqDllmMixin):
                 defer_cow_slot=defer_cow_slot,
                 max_prefix_len=key_limit,
             )
+            if self.probe_identity is not None:
+                # every reused KV prefix has a saved fold checkpoint and scalar
+                # slot scores; a host hit joins on load-back.
+                self._reset_probe_prefix_state()
+                self.probe_prefix_len = match_result.device_prefix_len
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
@@ -1561,6 +1664,7 @@ class Req(ReqDllmMixin):
         self.temp_input_top_logprobs_weights = None
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
+        self._reset_probe_prefix_state()
         self.mamba_branching_seqlen = None
         self.already_computed = 0
         self.kv.reset_for_retract()
@@ -1771,10 +1875,17 @@ class Req(ReqDllmMixin):
         )
 
 
+class ProbePrefixHit(NamedTuple):
+    length: int
+    last_token_id: int
+    gather_token_ids: Optional[torch.Tensor] = None
+
+
 class _MambaRadixCacheV2TrackEntry(NamedTuple):
     track_mask: bool
     track_position: int
     track_seqlen: int
+    track_boundary: int = -1
 
 
 def _gather_mamba_track_indices(
@@ -2112,6 +2223,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     mamba_track_seqlens: torch.Tensor = None  # shape: [b], int64
     # TBO rejects Mamba tracking; enabling it must also slice these CPU lists.
     mamba_track_seqlens_cpu: Optional[List[int]] = None
+    probe_mamba_ckpt_boundaries: Optional[List[int]] = None
     mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
     mamba_track_mask_cpu: Optional[List[bool]] = None  # shape: [b]
     mamba_track_mask_next_cpu: Optional[List[bool]] = None  # shape: [b]
@@ -2165,6 +2277,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Whether to return hidden states
     return_hidden_states: bool = False
     return_hidden_states_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
+    # per request of an extend: int64 CPU token ids of the reused prefix whose
+    # Per-request reused KV prefix checkpoint/prompt-gather metadata, or None.
+    probe_prefix_hits: Optional[List[Optional[ProbePrefixHit]]] = None
+    # Per-request prompt length when prompt probe rows reduce on-device to [1, P], else 0.
+    probe_prompt_reduce_lens: Optional[List[int]] = None
 
     # Has grammar
     has_grammar: bool = False
@@ -2447,6 +2564,27 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens = seq_lens_tensor
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
+        # a reused prefix replays exactly once, in the extend that first reuses it.
+        self.probe_prefix_hits = [r.take_probe_prefix_hit() for r in reqs]
+        self.probe_prompt_reduce_lens = (
+            [
+                len(r.origin_input_ids)
+                if (
+                    r.return_probe_scores
+                    and r.return_prompt_probe_scores
+                    and r.reduce_prompt_probe_scores
+                )
+                else 0
+                for r in reqs
+            ]
+            if any(
+                r.return_probe_scores
+                and r.return_prompt_probe_scores
+                and r.reduce_prompt_probe_scores
+                for r in reqs
+            )
+            else None
+        )
 
         if get_exec().features.enable_encoder_swa_bounded_replay:
             for req in reqs:
@@ -2487,6 +2625,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         mamba_track_mask_cpu = []
         mamba_track_positions_cpu = []
         mamba_track_seqlens_cpu = []
+        probe_mamba_ckpt_boundaries = []
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
             req.extend_batch_idx += 1
@@ -2560,6 +2699,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_mask_cpu.append(track_entry.track_mask)
                 mamba_track_positions_cpu.append(track_entry.track_position)
                 mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
+                probe_mamba_ckpt_boundaries.append(track_entry.track_boundary)
 
             if self.return_logprob:
                 # Find input logprob token ids.
@@ -2677,6 +2817,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if get_exec().mamba.enable_mamba_extra_buffer:
             self.mamba_prefill_track_mask_cpu = mamba_track_mask_cpu
             self.mamba_track_seqlens_cpu = mamba_track_seqlens_cpu
+            self.probe_mamba_ckpt_boundaries = probe_mamba_ckpt_boundaries
             # Ping-pong slot ids live on the device; gather them there.
             track_positions = torch.tensor(
                 mamba_track_positions_cpu, dtype=torch.int64, pin_memory=_pin
@@ -2807,6 +2948,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             track_mask=mask,
             track_position=track_position,
             track_seqlen=mamba_track_seqlen,
+            track_boundary=mamba_track_seqlen_aligned if mask else -1,
         )
 
     def _collect_deferred_mamba_cow_and_clear(self, reqs):
@@ -2898,12 +3040,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.mamba_track_seqlens,
                 self.mamba_prefill_track_mask_cpu,
                 self.mamba_track_seqlens_cpu,
+                self.probe_mamba_ckpt_boundaries,
             )
 
         self.merge_batch(running_batch)
         self.out_cache_loc = out_cache_loc
         if prefill_track is not None:
-            indices, mask, seqlens, mask_cpu, seqlens_cpu = prefill_track
+            indices, mask, seqlens, mask_cpu, seqlens_cpu, ckpt_bounds = prefill_track
             # Decode rows track nothing here; their index is the reserved slot 0.
             untracked = torch.zeros(
                 running_bs, dtype=torch.int64, device=indices.device
@@ -2917,6 +3060,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             )
             self.mamba_prefill_track_mask_cpu = mask_cpu + [False] * running_bs
             self.mamba_track_seqlens_cpu = seqlens_cpu + [-1] * running_bs
+            self.probe_mamba_ckpt_boundaries = (
+                None if ckpt_bounds is None else ckpt_bounds + [-1] * running_bs
+            )
         if merged_seq_lens_cpu is not None:
             self.seq_lens_cpu = merged_seq_lens_cpu
         if tail_base is not None:
@@ -3183,6 +3329,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_idle(self):
         self.forward_mode = ForwardMode.IDLE
+        self.probe_prefix_hits = None
+        self.probe_prompt_reduce_lens = None
         self.input_ids = torch.empty(0, dtype=torch.int64, device=self.device)
         self.seq_lens = torch.empty(0, dtype=torch.int64, device=self.device)
         self.seq_lens_cpu = torch.empty(0, dtype=torch.int64)
@@ -3290,7 +3438,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
+        self.probe_prefix_hits = None
+        self.probe_prompt_reduce_lens = None
         self.mamba_track_seqlens_cpu = None
+        self.probe_mamba_ckpt_boundaries = None
         self.mamba_prefill_track_mask_cpu = None
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
@@ -3444,6 +3595,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_mask = None
         self.mamba_track_seqlens = None
         self.mamba_track_seqlens_cpu = None
+        self.probe_mamba_ckpt_boundaries = None
         self.mamba_prefill_track_mask_cpu = None
         self.mamba_track_mask_cpu = None
         self.mamba_track_mask_next_cpu = None
@@ -3463,6 +3615,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.has_grammar = any(req.grammar for req in self.reqs)
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
+        if self.probe_prefix_hits is not None:
+            self.probe_prefix_hits = [self.probe_prefix_hits[i] for i in keep_indices]
+        if self.probe_prompt_reduce_lens is not None:
+            self.probe_prompt_reduce_lens = [
+                self.probe_prompt_reduce_lens[i] for i in keep_indices
+            ]
 
         if self.spec_info:
             self.spec_info.filter_batch(
@@ -3507,6 +3665,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_mask = None
         self.mamba_track_seqlens = None
         self.mamba_track_seqlens_cpu = None
+        self.probe_mamba_ckpt_boundaries = None
         self.mamba_prefill_track_mask_cpu = None
         self.mamba_track_mask_cpu = None
         self.mamba_track_mask_next_cpu = None
@@ -3531,6 +3690,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.return_hidden_states_mode, other.return_hidden_states_mode
         )
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
+        # the merged-in batch already ran or is the running decode batch, so its
+        # requests have no prefix checkpoint to load.
+        if self.probe_prefix_hits is not None:
+            self.probe_prefix_hits = self.probe_prefix_hits + [None] * len(other.reqs)
+        if self.probe_prompt_reduce_lens is not None:
+            self.probe_prompt_reduce_lens = self.probe_prompt_reduce_lens + [0] * len(
+                other.reqs
+            )
         self.is_prefill_only = self.is_prefill_only and other.is_prefill_only
 
         if self.spec_info:
@@ -3579,6 +3746,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_mask=self.mamba_track_mask,
             mamba_track_seqlens=self.mamba_track_seqlens,
             mamba_track_seqlens_cpu=self.mamba_track_seqlens_cpu,
+            probe_mamba_ckpt_boundaries=self.probe_mamba_ckpt_boundaries,
             mamba_prefill_track_mask_cpu=self.mamba_prefill_track_mask_cpu,
             mamba_track_mask_cpu=self.mamba_track_mask_cpu,
             mamba_track_mask_next_cpu=self.mamba_track_mask_next_cpu,

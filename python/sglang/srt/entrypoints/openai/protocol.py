@@ -1052,6 +1052,17 @@ class ChatCompletionRequest(PDRoutingFields):
     # Flat sampling masks in choices[].meta_info (requires return_meta_info); base64 by default as above.
     return_flat_raw_sampling_mask: bool = False
     return_flat_raw_sampling_mask_b64: bool = True
+    requested_monitors: Optional[List[str]] = Field(
+        default=None,
+        description="mmp monitors to run on this request, by deployed name. "
+        "Omit to run only always-on monitors; pass a list (possibly empty) to opt "
+        "into monitoring data on every streamed chunk.",
+    )
+    return_probe_scores: bool = Field(
+        default=False,
+        description="With monitoring, also return the prompt's probe scores: the "
+        "first chunk's scores then start at position 0, not at the first output.",
+    )
     reasoning_effort: ReasoningEffortType = Field(
         default=None,
         description="Constrains effort on reasoning for reasoning models. "
@@ -1413,12 +1424,17 @@ class ChatMessage(BaseModel):
     content: Optional[str] = None
     reasoning_content: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = Field(default=None, examples=[None])
+    # mmp: a non-streaming completion is one segment, so its monitoring object is
+    # on the message. None when the request was not monitored.
+    monitoring: Optional[Dict[str, Any]] = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
         if self.tool_calls is None:
             data.pop("tool_calls", None)
+        if self.monitoring is None:
+            data.pop("monitoring", None)
         return data
 
 

@@ -481,6 +481,11 @@ class Engine(EngineScoreMixin, EngineBase):
         session_id: Optional[str] = None,
         *,
         cache_salt: Optional[Union[List[str], str]] = None,
+        # Per-token probe scores (--probe-manifest); see GenerateReqInput.
+        return_probe_scores: bool = False,
+        return_prompt_probe_scores: bool = True,
+        reduce_prompt_probe_scores: bool = False,
+        mmp_monitor_names: Optional[List[str]] = None,
     ) -> Union[Dict, Iterator[Dict]]:
         """
         The arguments of this function is the same as `sglang/srt/managers/io_struct.py::GenerateReqInput`.
@@ -507,6 +512,10 @@ class Engine(EngineScoreMixin, EngineBase):
             custom_logit_processor=custom_logit_processor,
             require_reasoning=require_reasoning,
             return_hidden_states=return_hidden_states,
+            return_probe_scores=return_probe_scores,
+            return_prompt_probe_scores=return_prompt_probe_scores,
+            reduce_prompt_probe_scores=reduce_prompt_probe_scores,
+            mmp_monitor_names=mmp_monitor_names,
             return_routed_experts=return_routed_experts,
             routed_experts_start_len=routed_experts_start_len,
             stream=stream,
@@ -592,6 +601,11 @@ class Engine(EngineScoreMixin, EngineBase):
         session_id: Optional[str] = None,
         *,
         cache_salt: Optional[Union[List[str], str]] = None,
+        # Per-token probe scores (--probe-manifest); see GenerateReqInput.
+        return_probe_scores: bool = False,
+        return_prompt_probe_scores: bool = True,
+        reduce_prompt_probe_scores: bool = False,
+        mmp_monitor_names: Optional[List[str]] = None,
     ) -> Union[Dict, AsyncIterator[Dict]]:
         """
         The arguments of this function is the same as `sglang/srt/managers/io_struct.py::GenerateReqInput`.
@@ -617,6 +631,10 @@ class Engine(EngineScoreMixin, EngineBase):
             lora_path=lora_path,
             require_reasoning=require_reasoning,
             return_hidden_states=return_hidden_states,
+            return_probe_scores=return_probe_scores,
+            return_prompt_probe_scores=return_prompt_probe_scores,
+            reduce_prompt_probe_scores=reduce_prompt_probe_scores,
+            mmp_monitor_names=mmp_monitor_names,
             return_routed_experts=return_routed_experts,
             routed_experts_start_len=routed_experts_start_len,
             stream=stream,

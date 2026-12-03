@@ -1,0 +1,94 @@
+---
+title: "Probe Monitoring"
+metatags:
+    description: "Score probes while serving and report monitors on chat completions."
+---
+
+SGLang can score probes on model activations during serving and fold them on GPU. On `/v1/chat/completions`, SGLang reports scores and monitor events as the Model Monitoring Protocol (MMP) `monitoring` object.
+
+## Install
+
+The `probes` extra installs `goodfire-inference`. Add `huggingface-hub` (or `goodfire-inference[hf]`) to load probe packs directly from Hugging Face.
+
+```bash
+pip install "sglang[probes]"
+```
+
+## Launch and supported runtimes
+
+```bash
+# From a Hugging Face probe pack (resolves probes.toml and mmp.toml)
+python -m sglang.launch_server --model-path MODEL_PATH \
+  --probe-manifest Goodfire/Kimi-K3.1-monitors \
+  --mmp-config Goodfire/Kimi-K3.1-monitors
+
+# Or from local TOML files / a local pack directory
+python -m sglang.launch_server --model-path MODEL_PATH \
+  --probe-manifest /probes/probes.toml \
+  --mmp-config /probes/mmp.toml
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--probe-manifest` | Local TOML file (`probes.toml`), local pack directory, or Hugging Face repo spec (`org/repo[@rev][:subpath]`) listing the probes and tap sites to score in the forward pass. |
+| `--mmp-config` | Local TOML file (`mmp.toml`), local pack directory, or Hugging Face repo spec defining monitors and probe identities. |
+
+Runtime behavior and limits:
+
+- **Tensor parallelism (driver-only scoring):** Only each pipeline stage's TP rank 0 installs probe weights and scores taps. Non-zero TP ranks read only CPU manifest metadata to keep prefix-cache and HiCache keys aligned, using no GPU memory for probes.
+- **Pipeline parallelism (`--pp-size > 1`):** Each pipeline stage installs taps only for manifest sites on its local layers (on TP rank 0) and relays raw projections forward in `PPProxyTensors` across microbatches. Non-owning stages allocate zero tap GPU memory. Only the last pipeline stage's TP rank 0 builds `ProbeSet`, runs the GPU fold, and holds `ProbeOutputScores` and `ProbeCheckpointPool`, returning folded per-token scores to stage 0 for streaming.
+- **Prefill/Decode (PD) disaggregation:** Supported across all SGLang PD backends (`mooncake`, `nixl`, `mori`, `ascend`, `fake`), including decode-side prefix caching (`--disaggregation-decode-enable-radix-cache`), retraction backups, and heterogeneous TP/PP pools. Prefill and decode validate matching probe `checkpoint_hash` during PD bootstrap and fail closed on mismatch. Prefill evaluates any prompt-reading monitors locally and transfers the post-prefill fold state, validation metadata, and compact prompt events in `MetadataBuffers` alongside `output_ids`. When `return_probe_scores: true`, Prefill returns prompt per-token scores (`0..L_prompt - 1`) in its HTTP response so a PD router can merge them into Decode's chunk 0.
+- **Prefix cache checkpoints:** SGLang stores per-token scalar folded scores beside KV slots and sparse fold-state checkpoints to resume prefix hits without replaying the prefix. On hybrid SSM models, checkpoints mirror the Mamba state pool. On pure-attention models, checkpoints mirror KV pages 1-to-1 (a larger `--page-size` reduces checkpoint memory for wide fold states).
+- **Hierarchical cache (HiCache):** Host memory caching and `--hicache-storage-backend file` are supported. Probe scores and checkpoints move as sidecar pools beside KV pages on the folding rank only. `--hicache-host-memory-mode buffer_only`, `--hicache-storage-key-scheme unified`, and other storage backends fail at startup.
+- **Speculative decoding:** `--speculative-algorithm DSPARK` and `--speculative-algorithm DFLASH` are supported. Other speculative algorithms fail at startup.
+- **Unsupported runtimes:** Decode context parallelism (`--dcp-size > 1`), two-batch overlap (`--enable-two-batch-overlap`), HiSparse (`--enable-hisparse`), unified memory (`--enable-unified-memory`), unified cache external linker (`--enable-unified-cache-external-linker`), `SGLANG_RUST_SERVER`, and streaming sessions are not supported and fail at startup with an error naming the flag.
+
+## Model tap sites
+
+A probe reads a tap that the model places, written `<module>@<port>` (or `<module>` for a layer output):
+
+- **Qwen3.5:** Layer outputs at `model.layers.N` (the residual stream after layer `N`), and sequence mixer inputs after the input norm at `model.layers.N.linear_attn@input` or `model.layers.N.self_attn@input`.
+- **Kimi-K3:** Attention inputs at `model.layers.N.self_attn@input` and attention-residual streams at `model.model.materialized_streams.N`.
+
+## Configuration
+
+### Probe manifest (`probes.toml`)
+
+`--probe-manifest` takes a TOML manifest (or directory / Hugging Face repo spec) listing each probe file that `goodfire-inference` loads (`.safetensors` recommended, `.pt` supported):
+
+```toml
+[[probes]]
+name = "harm"
+path = "probes/harm.safetensors" # relative to this TOML file
+hook_path = "model.layers.39.self_attn@input"
+```
+
+Each `[[probes]]` entry has `path` (relative to the manifest), `hook_path`, and optional `name` (default: the probe file stem). Multi-output probes expand to `{name}_0`, `{name}_1`, and so on. Duplicate names fail at startup. See `goodfire-inference` for the full probe checkpoint and manifest schema.
+
+### MMP configuration (`mmp.toml`)
+
+```toml
+[mmp]
+version = 1
+
+[mmp.probes.harm]
+monitor_id = "mon_harm"
+version = 1
+
+[mmp.monitors.harm]
+return_when = "on_request"   # or "always"
+event_threshold = -1e9       # pass-through floor when router rules.toml owns thresholds
+
+[mmp.monitors.harm.config]
+probe = "harm"
+```
+
+`[mmp.probes.<name>]` assigns an installed probe its `monitor_id` and `version`. `[mmp.monitors.<name>]` sets `return_when`, `event_threshold` (in raw logit units; use `-1e9` when a downstream router's `rules.toml` owns operating thresholds), and `config` (`probe` or `probes`, `on`, `repeat`, `read`). Unknown keys fail at startup. See `goodfire-inference/README.md` for the full MMP configuration and wire-format specification.
+
+## Requests and monitoring response
+
+`GET /monitors` returns the deployed monitor names, for example `{"version": 1, "monitors": ["harm"]}`.
+
+A chat completion is monitored when the request sends `requested_monitors` (monitors to run in addition to always-on monitors; an empty list counts) or when the server has a monitor with `return_when = "always"`. Unknown monitor names fail with HTTP 400. Monitored requests cannot set `return_hidden_states`. Setting `return_probe_scores: true` also returns the prompt's scores.
+
+Each chunk with a choice in a monitored stream carries `choices[0].delta.monitoring` (`probes`, `prompt_token_count`, `events`, `scores`), and non-streaming responses carry one `choices[0].message.monitoring`. Positions count prompt tokens from 0, then output tokens. A token gets its score in the next forward pass, so the score arrives on a later chunk than its text, and the final output token has no score. Each chunk carries only new scores; a chunk with no new scores, including the finish chunk, has `"monitoring": {}`.

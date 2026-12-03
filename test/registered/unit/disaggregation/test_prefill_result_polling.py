@@ -138,6 +138,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     chunked_req = Scheduler.chunked_req
     launch_batch_sample_if_needed = Scheduler.launch_batch_sample_if_needed
     _copy_result_to_cpu = Scheduler._copy_result_to_cpu
+    _copies_probe_scores = Scheduler._copies_probe_scores
+    # A server without --probe-manifest: no probe rows are copied.
+    probe_identity = None
     pause_generation = Scheduler.pause_generation
     _retract_batches = Scheduler._retract_batches
     _publish_paused_state = Scheduler._publish_paused_state

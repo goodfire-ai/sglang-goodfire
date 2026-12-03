@@ -32,6 +32,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import layernorm_sp, zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
+from sglang.srt.layers.activation_tap import TapPoint, mixer_input_tap
 from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -3186,6 +3187,14 @@ def _stage_facts(
     )
 
 
+def _stream_tap(stream_idx: int, hidden_size: int) -> TapPoint:
+    # the probe hook path's spelling; resolve_taps appends @output to a portless path
+    return TapPoint(
+        site=f"model.model.materialized_streams.{stream_idx}@output",
+        hidden_size=hidden_size,
+    )
+
+
 class KimiK3DecoderLayer(nn.Module):
     """Decoder layer carrying the K3 attention-residual stream."""
 
@@ -3235,6 +3244,16 @@ class KimiK3DecoderLayer(nn.Module):
                 alt_stream=alt_streams[1] if alt_streams is not None else None,
                 gate_alt_stream=alt_streams[2] if alt_streams is not None else None,
             )
+
+        self.mixer_input_tap = mixer_input_tap(
+            prefix=f"{prefix}.self_attn", hidden_size=config.hidden_size
+        )
+        # attention-residual stream layer_idx - 1 is this layer's attention input
+        self.stream_tap = (
+            _stream_tap(layer_idx - 1, config.hidden_size)
+            if config.attn_res_block_size is not None and layer_idx > 0
+            else None
+        )
 
         # the attention drops the fusion when its o_proj cannot write into
         # caller-owned storage; the FFN read's fused all-reduce must agree
@@ -3371,6 +3390,12 @@ class KimiK3DecoderLayer(nn.Module):
         if forward_batch.forward_mode.is_idle():
             return hidden_states
 
+        # the input norm's output, complete on every TP rank: the attention boundary
+        # has finished the previous layer's sum and gathered any SP-MoE shard
+        self.mixer_input_tap.capture(hidden_states)
+        if self.stream_tap is not None:
+            self.stream_tap.capture(hidden_states)
+
         # MLA layers with q_lora_rank read their latent inputs from the
         # attention-TP context.
         from sglang.srt.layers.layer_boundary import (
@@ -3496,6 +3521,12 @@ class KimiK3LinearModel(nn.Module):
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.
         self.attn_bank = AttnBank() if config.attn_res_block_size is not None else None
+        # the last layer's stream is the output-side mixture after the final norm
+        self.output_stream_tap = (
+            _stream_tap(config.num_hidden_layers - 1, config.hidden_size)
+            if config.attn_res_block_size is not None and self.pp_group.is_last_rank
+            else None
+        )
         # The layer stack's last FFN leaves its output on the rows the final
         # read takes.
         if self.pp_group.is_last_rank:
@@ -3703,6 +3734,8 @@ class KimiK3LinearModel(nn.Module):
         )
         if self.attn_bank is not None:
             self.attn_bank.close()
+        if self.output_stream_tap is not None:
+            self.output_stream_tap.capture(hidden_states)
 
         if packs_aux:
             return hidden_states, aux_hidden_states.finalize()

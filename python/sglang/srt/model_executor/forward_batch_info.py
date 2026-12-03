@@ -517,6 +517,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # === Borrowed from ScheduleBatch: config / flags (by-value) ===
     # For logprob
     return_logprob: bool = False
+    # Per request: reused KV prefix metadata (length, last token id, and optional
+    # token ids when scalar prompt scores must be gathered), or None.
+    probe_prefix_hits: Optional[List[Optional[Any]]] = None
+    # Per request: prompt length when prompt probe rows reduce on-device to [1, P], else 0.
+    probe_prompt_reduce_lens: Optional[List[int]] = None
+    # Per request: logical mamba track slot indices (not mutated by attention backends)
+    # and exact aligned checkpoint boundary depths (-1 when untracked) for probe ckpts.
+    probe_mamba_track_indices: Optional[torch.Tensor] = None
+    probe_mamba_ckpt_boundaries: Optional[List[int]] = None
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
     beam: Optional[BeamForwardInputs] = None
@@ -1064,6 +1073,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             replace_positions=batch.replace_positions,
             # Scalar config / flags
             return_logprob=batch.return_logprob,
+            probe_prefix_hits=batch.probe_prefix_hits,
+            probe_prompt_reduce_lens=batch.probe_prompt_reduce_lens,
+            probe_mamba_track_indices=batch.mamba_track_indices,
+            probe_mamba_ckpt_boundaries=(
+                list(batch.probe_mamba_ckpt_boundaries)
+                if batch.probe_mamba_ckpt_boundaries is not None
+                else None
+            ),
             is_extend_in_batch=batch.is_extend_in_batch,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
             can_run_dp_draft_cuda_graph=batch.can_run_dp_draft_cuda_graph,

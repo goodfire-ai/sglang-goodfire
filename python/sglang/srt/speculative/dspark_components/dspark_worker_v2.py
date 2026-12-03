@@ -9,6 +9,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.probe_aggregation.runtime import fold_probe_scores_after_verify
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -1317,6 +1318,33 @@ class DSparkWorkerV2(BaseSpecWorker):
                 out_tokens=accept.out_tokens,
                 commit_lens=accept.commit_lens,
             )
+        mamba_commit_indices = None
+        if self.target_worker.model_runner.probe_aggregation_manager is not None:
+            mamba_commit_indices = self._compute_target_mamba_commit_indices(
+                batch=batch,
+                seq_lens_pre_verify=prefix_lens,
+                seq_lens_post_verify=accept.new_seq_lens,
+                commit_lens=accept.commit_lens,
+            )
+            _, mamba_track_indices, mamba_steps_to_track = (
+                mamba_commit_indices
+                if mamba_commit_indices is not None
+                else (None, None, None)
+            )
+            # prefix from the accept: without overlap, batch.seq_lens can be the
+            # in-graph accept's output buffer, which this step's replay rewrote.
+            fold_probe_scores_after_verify(
+                self.target_worker.model_runner,
+                logits_output,
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=accept.new_seq_lens - accept.commit_lens,
+                verify_tokens=verify_ids_2d,
+                verify_slots=verify_window.verify_cache_loc_2d,
+                commit_lens=accept.commit_lens,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+            )
+
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
         )
@@ -1333,6 +1361,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
             commit_lens=accept.commit_lens,
+            precomputed=mamba_commit_indices,
         )
 
         folded_commit = graph_accept and (
@@ -1472,23 +1501,24 @@ class DSparkWorkerV2(BaseSpecWorker):
             return in_graph
         return accept.commit_lens + accept.cap_trim_lens
 
-    def _commit_target_mamba_states_after_verify(
+    def _compute_target_mamba_commit_indices(
         self,
         *,
         batch: ScheduleBatch,
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
         commit_lens: torch.Tensor,
-    ) -> None:
-        """Commit the last accepted verify step's KDA/mamba state (chain
-        layout: step index = commit_lens - 1) into the persistent caches."""
+    ) -> Optional[
+        tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+    ]:
+        """Compute (last_correct_step_indices, mamba_track_indices, mamba_steps_to_track)
+        without running the Mamba HBM scatter yet."""
         if not self._need_mamba_verify_commit:
-            return
+            return None
         # Chain layout only: step index = commit_lens - 1. A tree (topk > 1)
         # layout would need the accept-index mapping the shared spec_utils
         # commit helper does.
         assert get_spec().speculative_eagle_topk in (None, 1)
-        attn_backend = self.target_worker.model_runner.attn_backend
 
         mamba_track_indices = batch.mamba_track_indices
         mamba_track_interval = 0
@@ -1552,7 +1582,35 @@ class DSparkWorkerV2(BaseSpecWorker):
                     to_track_ith.to(torch.int64),
                     torch.full_like(to_track_ith, -1, dtype=torch.int64),
                 )
+        return last_correct_step_indices, mamba_track_indices, mamba_steps_to_track
 
+    def _commit_target_mamba_states_after_verify(
+        self,
+        *,
+        batch: ScheduleBatch,
+        seq_lens_pre_verify: torch.Tensor,
+        seq_lens_post_verify: torch.Tensor,
+        commit_lens: torch.Tensor,
+        precomputed: Optional[
+            tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+        ] = None,
+    ) -> None:
+        """Commit the last accepted verify step's KDA/mamba state (chain
+        layout: step index = commit_lens - 1) into the persistent caches."""
+        if not self._need_mamba_verify_commit:
+            return
+        if precomputed is None:
+            precomputed = self._compute_target_mamba_commit_indices(
+                batch=batch,
+                seq_lens_pre_verify=seq_lens_pre_verify,
+                seq_lens_post_verify=seq_lens_post_verify,
+                commit_lens=commit_lens,
+            )
+            assert precomputed is not None
+        last_correct_step_indices, mamba_track_indices, mamba_steps_to_track = (
+            precomputed
+        )
+        attn_backend = self.target_worker.model_runner.attn_backend
         attn_backend.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_correct_step_indices,
             mamba_track_indices=mamba_track_indices,

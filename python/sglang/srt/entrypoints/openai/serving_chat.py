@@ -18,7 +18,12 @@ from typing import (
     Optional,
 )
 
-from sglang.srt.runtime_context import get_model, get_serving
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_model,
+    get_observability,
+    get_serving,
+)
 
 
 class ThinkingMode(str, Enum):
@@ -51,6 +56,13 @@ from sglang.srt.entrypoints.openai import (
     chat_encoding_adapters,
     encoding_dsv32,
 )
+from sglang.srt.entrypoints.openai import mmp as openai_mmp
+from sglang.srt.entrypoints.openai.mmp import (
+    coalesce_segment,
+    monitor_content_stream,
+    select_monitors,
+)
+from sglang.srt.utils.patch_tokenizer import decode_without_hf_kwargs
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
@@ -382,6 +394,15 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
     return config or None
 
 
+# The engine's raw probe rows; a chat client gets probe scores only through the
+# monitoring object.
+_PROBE_META_KEYS = ("probe_scores", "prompt_probe_scores", "probe_prompt_events")
+
+
+def _client_meta_info(meta_info: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in meta_info.items() if k not in _PROBE_META_KEYS}
+
+
 class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
@@ -404,6 +425,23 @@ class OpenAIServingChat(OpenAIServingBase):
         self.default_chat_template_kwargs = (
             get_serving().default_chat_template_kwargs or {}
         )
+        # the deployed mmp config, monitors (None: plain chat completions) and reported probes
+        mmp_config = get_observability().mmp_config
+        self.mmp_config = None
+        self.mmp_monitors = None
+        self.mmp_probes = ()
+        if mmp_config is not None:
+            mmp = openai_mmp.load_mmp_config(mmp_config)
+            self.mmp_config = mmp
+            self.mmp_monitors = mmp.monitors
+            self.mmp_probes = mmp.probes
+        self.probe_names = getattr(self.tokenizer_manager, "probe_names", None)
+        if self.probe_names is None and get_observability().probe_manifest:
+            from sglang.srt.layers.probe_inference import load_probe_manifest_metadata
+
+            self.probe_names = load_probe_manifest_metadata(
+                get_observability().probe_manifest
+            ).identity.names
         self._reasoning_detector = None
         if self.reasoning_parser:
             try:
@@ -798,6 +836,56 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
             )
         return canonical
+
+    def _split_unscored_tail(
+        self,
+        content: dict[str, Any],
+        index: int,
+        emitted: int,
+        stream_offsets: dict[int, int],
+        sampling_params: dict[str, Any],
+    ) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
+        """A monitored output as two: its new tokens but the last, which has no
+        probe row until the next output, then the last; None keeps it whole.
+        Cumulative output carries the whole text and ids; incremental output only
+        this output's, and each part then carries only its own text."""
+        if self._encoding_output() is not None:
+            # encoding adapters stream from token ids, not text
+            return None
+        count = content["meta_info"]["completion_tokens"]
+        incremental = get_serving().incremental_streaming_output
+        if incremental:
+            new_ids = list(content["output_ids"])
+            new_text = content["text"]
+        else:
+            # the ids list is live: it may hold later outputs' tokens already.
+            new_ids = list(content["output_ids"][emitted:count])
+            new_text = content["text"][stream_offsets.get(index, 0) :]
+        if len(new_ids) != count - emitted:
+            return None
+        text = content["text"]
+        tokenizer = self.tokenizer_manager.tokenizer
+        skip_special_tokens = sampling_params.get("skip_special_tokens", True)
+        spaces_between_special_tokens = sampling_params.get(
+            "spaces_between_special_tokens", True
+        )
+
+        def decode(token_ids):
+            # as the detokenizer decodes an output
+            if getattr(tokenizer, "is_fast", False):
+                return tokenizer.decode(
+                    token_ids,
+                    skip_special_tokens=skip_special_tokens,
+                    spaces_between_special_tokens=spaces_between_special_tokens,
+                )
+            return decode_without_hf_kwargs(tokenizer, token_ids, skip_special_tokens)
+
+        cut = openai_mmp.unscored_tail(new_text, new_ids, decode)
+        if not cut:
+            return None
+        if incremental:
+            return {**content, "text": text[:-cut]}, {**content, "text": text[-cut:]}
+        return {**content, "text": text[:-cut]}, content
 
     async def _generate_stream_content(
         self,
@@ -1221,6 +1309,11 @@ class OpenAIServingChat(OpenAIServingBase):
             if raw_request.headers.get("x-sglext-return-output-ids") == "1":
                 request.return_output_ids_in_sglext = True
 
+        # a monitored request needs the output's probe rows from the engine, and the
+        # prompt's when a monitor scores the prompt or the client asks for them.
+        monitors = select_monitors(self.mmp_monitors, request)
+        monitored = monitors is not None
+
         reasoning_effort = None
         if not uses_hunyuan_reasoning_effort(
             self.reasoning_parser, self.template_manager.reasoning_config
@@ -1331,6 +1424,22 @@ class OpenAIServingChat(OpenAIServingBase):
             routed_dp_rank=effective_routed_dp_rank,
             disagg_prefill_dp_rank=request.disagg_prefill_dp_rank,
             return_hidden_states=request.return_hidden_states,
+            return_probe_scores=monitored,
+            return_prompt_probe_scores=monitored
+            and get_disagg().disaggregation_mode != "decode"
+            and openai_mmp.needs_prompt_scores(
+                monitors, return_probe_scores=request.return_probe_scores
+            ),
+            reduce_prompt_probe_scores=monitored
+            and get_disagg().disaggregation_mode != "decode"
+            and openai_mmp.can_reduce_prompt_max(
+                monitors, return_probe_scores=request.return_probe_scores
+            ),
+            mmp_monitor_names=(
+                [m.name for m in monitors if m.on != "output"] or None
+                if monitored and get_disagg().disaggregation_mode == "prefill"
+                else None
+            ),
             return_routed_experts=request.return_routed_experts,
             routed_experts_start_len=request.routed_experts_start_len,
             rid=request.rid,
@@ -2485,6 +2594,31 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
 
         stream = self.tokenizer_manager.generate_request(adapted_request, raw_request)
+        # None: a plain chat completion; else delta.monitoring on every chunk
+        monitors = select_monitors(self.mmp_monitors, request)
+        if monitors is not None:
+            is_decode = get_disagg().disaggregation_mode == "decode"
+            prompt_rows = not is_decode and openai_mmp.needs_prompt_scores(
+                monitors, return_probe_scores=request.return_probe_scores
+            )
+            prompt_reduced = prompt_rows and openai_mmp.can_reduce_prompt_max(
+                monitors, return_probe_scores=request.return_probe_scores
+            )
+            stream = monitor_content_stream(
+                stream,
+                monitors,
+                self.mmp_probes,
+                prompt_rows=prompt_rows,
+                prompt_scores=not is_decode and request.return_probe_scores,
+                probe_names=self.probe_names,
+                prompt_reduced=prompt_reduced,
+            )
+
+        def quiet(chunk: str) -> str:
+            # a finish chunk is a segment of its own: the choice's last output
+            # already carried every event and score left.
+            return chunk if monitors is None else coalesce_segment([chunk], {})
+
         try:
             include_usage, continuous_usage_stats = should_include_usage(
                 request.stream_options,
@@ -2506,6 +2640,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_tokens[index] = self._reported_prompt_tokens(
                     content["meta_info"]
                 )
+                emitted = completion_tokens.get(index, 0)
                 completion_tokens[index] = content["meta_info"].get(
                     "completion_tokens", 0
                 )
@@ -2598,7 +2733,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 if is_firsts.get(index, True):
                     is_firsts[index] = False
                     # K2 templates require preserved thinking, including empty reasoning.
-                    yield build_sse_content(
+                    role_chunk = build_sse_content(
                         omit_null_reasoning=wire.omit_null_delta,
                         chunk_id=wire.response_id(content["meta_info"]["id"]),
                         created=created,
@@ -2613,6 +2748,12 @@ class OpenAIServingChat(OpenAIServingBase):
                             else None
                         ),
                     )
+                    if monitors is not None:
+                        # the prompt's monitoring rides the role chunk when ready
+                        role_chunk = coalesce_segment(
+                            [role_chunk], content["meta_info"]["prompt_monitoring"]
+                        )
+                    yield role_chunk
                     stream_started = True
 
                 # Settle the stop token here, where the whole generated text is
@@ -2635,29 +2776,66 @@ class OpenAIServingChat(OpenAIServingBase):
                         )
                         content = {**content, "text": text}
 
-                # Generate streaming content (override in subclass for custom behavior)
-                async for chunk in self._generate_stream_content(
-                    content=content,
-                    index=index,
-                    request=request,
-                    created=created,
-                    stream_offsets=stream_offsets,
-                    reasoning_parser_dict=reasoning_parser_dict,
-                    parser_dict=parser_dict,
-                    has_tool_calls=has_tool_calls,
-                    choice_logprobs=choice_logprobs,
-                    finish_reason_type=finish_reason_type,
-                    continuous_usage_stats=continuous_usage_stats,
-                    prompt_tokens=prompt_tokens,
-                    reasoning_tokens=reasoning_tokens,
-                    completion_tokens=completion_tokens,
-                    wire=wire,
-                ):
-                    yield chunk
+                parts = [(content, choice_logprobs)]
+                if monitors is not None and finish_reason_type is None:
+                    split = self._split_unscored_tail(
+                        content,
+                        index,
+                        emitted,
+                        stream_offsets,
+                        adapted_request.sampling_params,
+                    )
+                    if split is not None:
+                        # logprobs name their tokens: they go with the last one.
+                        parts = [(split[0], None), (split[1], choice_logprobs)]
+                for part, (part_content, part_logprobs) in enumerate(parts):
+                    # Generate streaming content (override in subclass for custom behavior)
+                    segment_chunks = []
+                    async for chunk in self._generate_stream_content(
+                        content=part_content,
+                        index=index,
+                        request=request,
+                        created=created,
+                        stream_offsets=stream_offsets,
+                        reasoning_parser_dict=reasoning_parser_dict,
+                        parser_dict=parser_dict,
+                        has_tool_calls=has_tool_calls,
+                        choice_logprobs=part_logprobs,
+                        finish_reason_type=finish_reason_type,
+                        continuous_usage_stats=continuous_usage_stats,
+                        prompt_tokens=prompt_tokens,
+                        reasoning_tokens=reasoning_tokens,
+                        completion_tokens=completion_tokens,
+                        wire=wire,
+                    ):
+                        if monitors is None:
+                            yield chunk
+                        else:
+                            segment_chunks.append(chunk)
+                    if monitors is not None:
+                        # one scheduler output is one mmp segment; its unscored last
+                        # token may follow as its own, with empty monitoring.
+                        monitoring = (
+                            content["meta_info"]["monitoring"] if part == 0 else {}
+                        )
+                        if monitoring and not segment_chunks:
+                            segment_chunks.append(
+                                build_sse_content(
+                                    omit_null_reasoning=wire.omit_null_delta,
+                                    chunk_id=wire.response_id(
+                                        content["meta_info"]["id"]
+                                    ),
+                                    created=created,
+                                    model=request.model,
+                                    index=index,
+                                )
+                            )
+                        if segment_chunks:
+                            yield coalesce_segment(segment_chunks, monitoring)
 
             # Send finish_reason chunks for each index that completed
             for chunk in end_frames(close_open_choices=interrupted):
-                yield chunk
+                yield quiet(chunk)
 
             # Send hidden states if requested
             if request.return_hidden_states and hidden_states:
@@ -2814,7 +2992,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     exc_info=not isinstance(e, ValueError),
                 )
                 for chunk in end_frames(close_open_choices=True):
-                    yield chunk
+                    yield quiet(chunk)
             else:
                 error = self.create_streaming_error_response(str(e))
                 yield f"data: {error}\n\n"
@@ -2884,6 +3062,9 @@ class OpenAIServingChat(OpenAIServingBase):
         ),
     ) -> ChatCompletionResponse | ORJSONResponse:
         """Build chat completion response from generation results"""
+        # mmp positions count the engine's prompt tokens, which usage may not
+        raw_ret = ret
+        monitors = select_monitors(self.mmp_monitors, request)
         if self._uncounted_prompt_tokens():
             ret = [
                 {
@@ -2953,6 +3134,27 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # Handle hidden states
             hidden_states = process_hidden_states_from_ret(ret_item, request)
+            # mmp: the whole non-streaming response is one segment.
+            if monitors is not None:
+                is_decode = get_disagg().disaggregation_mode == "decode"
+                prompt_rows = not is_decode and openai_mmp.needs_prompt_scores(
+                    monitors, return_probe_scores=request.return_probe_scores
+                )
+                prompt_reduced = prompt_rows and openai_mmp.can_reduce_prompt_max(
+                    monitors, return_probe_scores=request.return_probe_scores
+                )
+                raw_meta = raw_ret[idx]["meta_info"]
+                monitoring = openai_mmp.non_stream_monitoring_for_meta(
+                    monitors,
+                    self.mmp_probes,
+                    prompt_rows=prompt_rows,
+                    prompt_scores=not is_decode and request.return_probe_scores,
+                    meta=raw_meta,
+                    probe_names=self.probe_names,
+                    prompt_reduced=prompt_reduced,
+                )
+            else:
+                monitoring = None
 
             finish_reason = ret_item["meta_info"]["finish_reason"]
 
@@ -3031,7 +3233,9 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
             choice_meta_info = (
-                ret_item["meta_info"] if request.return_meta_info else None
+                _client_meta_info(ret_item["meta_info"])
+                if request.return_meta_info
+                else None
             )
             # NOTE: content should not be None but empty string to make sure retokenize consistency.
             reasoning_text, tool_calls = self._get_parsed_response_fields(
@@ -3050,6 +3254,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         if reasoning_text or self.reasoning_parser == "k2_horizon"
                         else None
                     ),
+                    monitoring=monitoring,
                 ),
                 logprobs=choice_logprobs,
                 finish_reason=(

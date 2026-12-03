@@ -1,3 +1,8 @@
+> [!NOTE]
+> **This is Goodfire's fork of [SGLang](https://github.com/sgl-project/sglang)**, based on upstream commit [`563813c0d6`](https://github.com/sgl-project/sglang/commit/563813c0d60282fa848382fec600b40d28ddec98).
+> Goodfire added real-time probe monitoring. The server scores probes on model activations during serving and returns scores and monitor events on `/v1/chat/completions` through the Model Monitoring Protocol (MMP), using [goodfire-inference](https://github.com/goodfire-ai/goodfire-inference).
+> Goodfire changed some upstream files to add this. Setup is in [Probe Monitoring](docs/docs/advanced_features/goodfire_monitoring.mdx).
+
 # SGLang: Fast inference for LLMs and multimodal models
 
 <p align="center" id="sglangtop">

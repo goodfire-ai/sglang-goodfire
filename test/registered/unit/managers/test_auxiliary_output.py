@@ -388,6 +388,7 @@ def test_scheduler_copies_auxiliary_output_for_non_overlap_results():
     result.copy_to_cpu.assert_called_once_with(
         return_logprob=False,
         return_hidden_states=False,
+        copy_probe_scores=False,
     )
 
 

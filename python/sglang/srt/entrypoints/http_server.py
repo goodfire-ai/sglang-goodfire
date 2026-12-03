@@ -96,6 +96,7 @@ from sglang.srt.entrypoints.ollama.protocol import (
 )
 from sglang.srt.entrypoints.ollama.serving import OllamaServing
 from sglang.srt.entrypoints.openai.chat_encoding_adapters import native_text_parser
+from sglang.srt.entrypoints.openai.mmp import MMP_VERSION
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ClassifyRequest,
@@ -986,12 +987,53 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     return await serve_generate_request(obj, request)
 
 
+def _materialize_generate_probe_scores(payload: Any, probe_names: Any) -> Any:
+    """Materialize [N, P] float32 probe score chunks into {name: [float | None]}
+    at the raw /generate JSON serialization edge (never runs on MMP chat paths)."""
+    if not probe_names:
+        return payload
+    if isinstance(payload, list):
+        return [_materialize_generate_probe_scores(item, probe_names) for item in payload]
+    if not isinstance(payload, dict):
+        return payload
+    meta = payload.get("meta_info")
+    if not isinstance(meta, dict) or (
+        "probe_scores" not in meta and "prompt_probe_scores" not in meta
+    ):
+        return payload
+
+    def _to_named(chunks: Any) -> Dict[str, List[Optional[float]]]:
+        if isinstance(chunks, np.ndarray):
+            arr = chunks
+        elif not chunks:
+            return {name: [] for name in probe_names}
+        else:
+            arr = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+        if arr.shape[0] == 0:
+            return {name: [] for name in probe_names}
+        return {
+            name: [None if v != v else v for v in arr[:, col].tolist()]
+            for col, name in enumerate(probe_names)
+        }
+
+    meta = dict(meta)
+    for key in ("probe_scores", "prompt_probe_scores"):
+        if key in meta:
+            meta[key] = _to_named(meta[key])
+    return {**payload, "meta_info": meta}
+
+
 async def serve_generate_request(obj: GenerateReqInput, request: Request):
     """Serve an admitted generate request: `generate_request` after its
     contract check. A route that admits requests with its own parser calls
     this directly, so the body is not decoded and checked a second time."""
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
+    probe_names = (
+        getattr(_global_state.tokenizer_manager, "probe_names", None)
+        if obj.return_probe_scores
+        else None
+    )
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
@@ -1007,6 +1049,8 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
                 ):
+                    if probe_names is not None:
+                        out = _materialize_generate_probe_scores(out, probe_names)
                     event = b"data: " + dumps_json(out) + b"\n\n"
                     if (
                         getattr(obj, "is_single", False)
@@ -1047,6 +1091,8 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             ret = await _global_state.tokenizer_manager.generate_request(
                 obj, request
             ).__anext__()
+            if probe_names is not None:
+                ret = _materialize_generate_probe_scores(ret, probe_names)
             return orjson_response(ret)
         except ValueError as e:
             logger.error(f"[http_server] Error: {e}")
@@ -2021,6 +2067,17 @@ async def openai_v1_realtime_transcription(ws: WebSocket):
     # `Literal["transcription"]` constraint on TranscriptionSessionConfig.type
     # (see realtime/protocol.py).
     await ws.app.state.openai_serving_transcription.handle_websocket(ws)
+
+
+@app.get("/monitors", response_class=ORJSONResponse)
+async def mmp_capabilities(raw_request: Request):
+    """mmp capability query: the deployed monitors."""
+    config = raw_request.app.state.openai_serving_chat.mmp_config
+    if config is None:
+        return ORJSONResponse({"version": MMP_VERSION, "monitors": []})
+    from sglang.srt.entrypoints.openai.mmp import capabilities_payload
+
+    return ORJSONResponse(capabilities_payload(config))
 
 
 @app.get("/v1/models", response_class=ORJSONResponse)

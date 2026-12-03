@@ -309,8 +309,17 @@ class MambaComponent(TreeComponent):
             host_indices=host_indices,
             device_indices=device_indices,
         )
+        transfers = [transfer]
+        if PoolName.PROBE_CKPT in controller.mem_pool_host.entry_map:
+            transfers.append(
+                PoolTransfer(
+                    name=PoolName.PROBE_CKPT,
+                    host_indices=host_indices,
+                    device_indices=device_indices,
+                )
+            )
         empty = host_indices.new_empty(0)
-        operation = CacheOperation(empty, empty, node_id=-1, pool_transfers=[transfer])
+        operation = CacheOperation(empty, empty, node_id=-1, pool_transfers=transfers)
         write_host, write_device, write_pools = controller._move_write_operation(
             operation
         )

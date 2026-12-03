@@ -636,9 +636,17 @@ class CustomizedInfoError(ValueError):
     pass
 
 
+class ProbeMetadataError(ValueError):
+    pass
+
+
+PROBE_META_FLAG_VALID = 1
+
+
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
+    PROBE_PROMPT_EVENTS_MAX_BYTES = 4096
 
     def __init__(
         self,
@@ -651,6 +659,7 @@ class MetadataBuffers:
         output_dsa_topk_indices_dim: int = 0,
         *,
         kv_checksum_enabled: bool = False,
+        probe_state_width: int = 0,
     ):
         self.custom_mem_pool = custom_mem_pool
         self.output_dsa_topk_indices_dim = output_dsa_topk_indices_dim
@@ -750,6 +759,28 @@ class MetadataBuffers:
             self.bootstrap_room = torch.zeros(
                 (size, 8), dtype=bootstrap_room_dtype, device=device
             )
+            self.probe_state_width = int(probe_state_width)
+            if self.probe_state_width < 0:
+                raise ValueError(
+                    f"probe_state_width must be non-negative (got {probe_state_width})"
+                )
+            if self.probe_state_width > 0:
+                self.probe_state: Optional[torch.Tensor] = torch.zeros(
+                    (size, self.probe_state_width), dtype=torch.float32, device=device
+                )
+                # (prefix_len, last_token_id, prompt_events_bytes, flags)
+                self.probe_meta: Optional[torch.Tensor] = torch.zeros(
+                    (size, 4), dtype=torch.int64, device=device
+                )
+                self.probe_prompt_events: Optional[torch.Tensor] = torch.zeros(
+                    (size, self.PROBE_PROMPT_EVENTS_MAX_BYTES),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+            else:
+                self.probe_state = None
+                self.probe_meta = None
+                self.probe_prompt_events = None
 
         self.kv_checksum: torch.Tensor | None = None
         if kv_checksum_enabled:
@@ -777,10 +808,104 @@ class MetadataBuffers:
         digest, signature = self.kv_checksum[idx, :2].tolist()
         return int(digest), int(signature)
 
+    def set_probe_data(
+        self,
+        idx: int,
+        *,
+        state: torch.Tensor,
+        prefix_len: int,
+        last_token_id: int,
+        prompt_events: Optional[dict[str, float]] = None,
+        fired: Optional[list[str]] = None,
+    ) -> None:
+        """Write a request's post-prefill probe fold state, validation metadata,
+        and compact prompt monitoring payload into aux slot ``idx``."""
+        if (
+            self.probe_state is None
+            or self.probe_meta is None
+            or self.probe_prompt_events is None
+        ):
+            raise ProbeMetadataError("probe metadata buffers are not allocated")
+        if state.ndim != 1 or int(state.shape[0]) != self.probe_state_width:
+            raise ProbeMetadataError(
+                f"probe_state shape {tuple(state.shape)} does not match "
+                f"buffer width {self.probe_state_width}"
+            )
+        payload = (
+            msgspec.json.encode(
+                {"prompt_events": prompt_events or {}, "fired": fired or []}
+            )
+            if (prompt_events or fired)
+            else b""
+        )
+        if len(payload) > self.PROBE_PROMPT_EVENTS_MAX_BYTES:
+            raise ProbeMetadataError(
+                f"probe prompt_events payload ({len(payload)} bytes) exceeds "
+                f"disaggregation metadata capacity ({self.PROBE_PROMPT_EVENTS_MAX_BYTES} bytes)"
+            )
+        self.probe_state[idx].copy_(
+            state.detach().to(device=self.probe_state.device, dtype=torch.float32)
+        )
+        if payload:
+            self.probe_prompt_events[idx, : len(payload)].copy_(
+                torch.from_numpy(np.frombuffer(payload, dtype=np.uint8).copy()).to(
+                    device=self.probe_prompt_events.device
+                )
+            )
+        self.probe_meta[idx, 0] = int(prefix_len)
+        self.probe_meta[idx, 1] = int(last_token_id)
+        self.probe_meta[idx, 2] = len(payload)
+        self.probe_meta[idx, 3] = PROBE_META_FLAG_VALID
+        if self.probe_state.device.type != "cpu":
+            torch.get_device_module(self.probe_state.device).current_stream(
+                self.probe_state.device
+            ).synchronize()
+
+    def get_probe_data(
+        self, idx: int
+    ) -> Tuple[torch.Tensor, int, int, Optional[dict[str, Any]], int]:
+        """Read ``(state_fp32, prefix_len, last_token_id, prompt_events_payload, flags)``
+        from aux slot ``idx``."""
+        if (
+            self.probe_state is None
+            or self.probe_meta is None
+            or self.probe_prompt_events is None
+        ):
+            raise ProbeMetadataError("probe metadata buffers are not allocated")
+        prefix_len, last_token_id, payload_len, flags = (
+            int(v) for v in self.probe_meta[idx].tolist()
+        )
+        if not 0 <= payload_len <= self.PROBE_PROMPT_EVENTS_MAX_BYTES:
+            raise ProbeMetadataError(
+                f"Invalid probe prompt_events length: {payload_len}"
+            )
+        decoded: Optional[dict[str, Any]] = None
+        if payload_len > 0:
+            raw = self.probe_prompt_events[idx, :payload_len].cpu().numpy().tobytes()
+            try:
+                decoded = msgspec.json.decode(raw)
+            except (msgspec.DecodeError, TypeError, ValueError) as exc:
+                raise ProbeMetadataError(
+                    f"Corrupt probe prompt_events payload: {exc}"
+                ) from exc
+            if not isinstance(decoded, dict):
+                raise ProbeMetadataError(
+                    "Invalid probe prompt_events payload: expected JSON object"
+                )
+        return (
+            self.probe_state[idx].clone(),
+            prefix_len,
+            last_token_id,
+            decoded,
+            flags,
+        )
+
     def clear_slot(self, idx: int) -> None:
         """Reset the fields the next owner reads before its prefill writes
         them, so it sees "not yet written" instead of the previous owner's."""
         self.bootstrap_room[idx] = 0
+        if self.probe_meta is not None:
+            self.probe_meta[idx] = 0
         if self.kv_checksum is not None:
             self.kv_checksum[idx] = 0
 
@@ -804,6 +929,8 @@ class MetadataBuffers:
         if self.output_dsa_topk_indices is not None:
             bufs.append(self.output_dsa_topk_indices)
         bufs.append(self.bootstrap_room)
+        if self.probe_state is not None:
+            bufs.extend((self.probe_state, self.probe_meta, self.probe_prompt_events))
         if self.kv_checksum is not None:
             bufs.append(self.kv_checksum)
         bufs = [buf for buf in bufs if buf is not None]

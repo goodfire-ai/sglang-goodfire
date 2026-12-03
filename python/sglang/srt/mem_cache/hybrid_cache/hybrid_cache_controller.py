@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
+from sglang.srt.mem_cache.pool_host.probe import PROBE_ROW_STORAGE_BACKENDS
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.observability.trace import (
@@ -541,6 +542,11 @@ class HybridCacheController(BaseHiCacheController):
         for entry in host_pools or []:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
         self.storage_backend.on_host_pools_registered()
+        try:
+            self._check_probe_storage()
+        except ValueError:
+            self.detach_storage_backend()
+            raise
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
@@ -564,6 +570,49 @@ class HybridCacheController(BaseHiCacheController):
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+            self._check_probe_storage()
+
+    def _probe_host_pools(self) -> list:
+        pools = []
+        for name in (PoolName.PROBE, PoolName.PROBE_CKPT):
+            entry = self.mem_pool_host.entry_map.get(name)
+            if entry is not None:
+                pools.append(entry.host_pool)
+        return pools
+
+    def _check_probe_storage(self) -> None:
+        """Probe rows and checkpoints reach storage only through the backends whose
+        page path they implement, written by the rank that also writes the KV."""
+        probe_pools = self._probe_host_pools()
+        if not probe_pools:
+            return
+        if self.storage_backend_type not in PROBE_ROW_STORAGE_BACKENDS:
+            raise ValueError(
+                f"Storage backend {self.storage_backend_type!r} does not carry "
+                "probe score rows; with --probe-manifest use one of "
+                f"{PROBE_ROW_STORAGE_BACKENDS}."
+            )
+        # a non-writer's probe pages would go under a key the writer owns.
+        if any(p.holds_rows for p in probe_pools) and self.backup_skip:
+            raise ValueError(
+                "The rank that holds probe score rows is not this storage "
+                "backend's writer; probe rows cannot be stored."
+            )
+
+    def _stored_on_this_rank(self, transfers: list[PoolTransfer]) -> list[PoolTransfer]:
+        """All transfers but PROBE/PROBE_CKPT on a rank without probe rows; the
+        cross-rank hit-count minimum still bounds it by the rows rank's pages."""
+        probe_names = (PoolName.PROBE, PoolName.PROBE_CKPT)
+        if all(t.name not in probe_names for t in transfers):
+            return transfers
+        kept = []
+        for t in transfers:
+            if t.name in probe_names:
+                entry = self.mem_pool_host.entry_map.get(t.name)
+                if entry is not None and not entry.host_pool.holds_rows:
+                    continue
+            kept.append(t)
+        return kept
 
     @staticmethod
     def parse_storage_backend_extra_config(
@@ -1706,9 +1755,10 @@ class HybridCacheController(BaseHiCacheController):
             prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
             extra_info=_storage_read_extra(operation),
         )
-        if operation.pool_transfers:
+        query_transfers = self._stored_on_this_rank(operation.pool_transfers or [])
+        if query_transfers:
             hit_result = self.storage_backend.batch_exists_v2(
-                hash_value, operation.pool_transfers, extra_info
+                hash_value, query_transfers, extra_info
             )
         else:
             kv_hit_count = self.storage_backend.batch_exists(hash_value, extra_info)
@@ -1906,7 +1956,7 @@ class HybridCacheController(BaseHiCacheController):
             batch_hashes,
             batch_host_indices,
             extra_info,
-            kv_derived_transfers,
+            self._stored_on_this_rank(kv_derived_transfers),
         )
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
@@ -1934,7 +1984,7 @@ class HybridCacheController(BaseHiCacheController):
         ):
             # KV-derived sidecar pools are handled in CacheController._page_transfer_kv_batch.
             # Only handle non-KV-derived sidecar pools here.
-            transfers_nonkv = [
+            all_nonkv = [
                 transfer
                 for transfer in operation.pool_transfers
                 if transfer.indices_from_pool != PoolName.KV
@@ -1945,8 +1995,10 @@ class HybridCacheController(BaseHiCacheController):
                 if operation.sidecar_hash_values is not None
                 else kv_completed_pages
             )
-            self._sync_trailing_keys(transfers_nonkv, sidecar_hashes, sidecar_hit_pages)
+            self._sync_trailing_keys(all_nonkv, sidecar_hashes, sidecar_hit_pages)
             self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
+            transfers_nonkv = self._stored_on_this_rank(all_nonkv)
+            stored_names = {t.name for t in transfers_nonkv}
             try:
                 results = {}
                 for extra_info, transfers in _trailing_chain_groups(
@@ -1961,6 +2013,15 @@ class HybridCacheController(BaseHiCacheController):
                         )
                     )
                 pool_hits = count_pool_hits(results)
+                # Ranks that do not hold a driver-only pool (e.g. PROBE_CKPT)
+                # report its full key count so cross-rank MIN follows the holder.
+                for transfer in all_nonkv:
+                    if transfer.name not in stored_names:
+                        pool_hits[transfer.name] = (
+                            len(transfer.keys)
+                            if transfer.keys is not None
+                            else len(sidecar_hashes)
+                        )
             except Exception:
                 logger.exception(
                     "HiCache sidecar prefetch failed for request %s",
@@ -2105,6 +2166,10 @@ class HybridCacheController(BaseHiCacheController):
             _finish_op_trace(operation)
 
     def should_backup(self, transfer: PoolTransfer) -> bool:
+        # Probe rows and checkpoints are stored once, by the rank holding them.
+        if transfer.name in (PoolName.PROBE, PoolName.PROBE_CKPT):
+            entry = self.mem_pool_host.entry_map.get(transfer.name)
+            return entry is not None and entry.host_pool.holds_rows
         if not self.backup_skip:
             return True
 

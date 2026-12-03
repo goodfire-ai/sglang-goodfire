@@ -742,6 +742,10 @@ class TpModelWorker(BaseTpWorker):
                 # Skip sampling; spec_v2 worker fires its own publish post-verify.
                 return batch_result
 
+            self.model_runner.maybe_process_probe_aggregation(
+                logits_output=logits_output, forward_batch=forward_batch
+            )
+
             # Delay sampling only for normal generation requests.
             # Keep the existing grammar behavior unchanged.
             if (

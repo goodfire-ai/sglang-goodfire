@@ -344,6 +344,12 @@ class ReqState:
     # For incremental state update.
     # TODO(lianmin): do not initialize some lists if not needed.
     output_ids: List[int] = dataclasses.field(default_factory=list)
+
+    # Probe score chunks: list of contiguous [k, P] float32 np.ndarray chunks
+    # (None until the first probe output arrives; no vstack per decode step).
+    probe_scores: Optional[List[np.ndarray]] = None
+    prompt_probe_scores: Optional[List[np.ndarray]] = None
+    probe_prompt_events: Optional[Dict[str, Any]] = None
     canary_info: Optional[ReqStateCanaryInfo] = None
     input_token_logprobs_val: List[float] = dataclasses.field(default_factory=list)
     input_token_logprobs_idx: List[int] = dataclasses.field(default_factory=list)
@@ -906,6 +912,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.dump_requests_exclude_meta_keys: List[str] = [
             "routed_experts",
             "hidden_states",
+            "probe_scores",
+            "prompt_probe_scores",
+            "probe_prompt_events",
         ]
         self.dump_request_list: List[Tuple] = []
         # (finish time, pickled (obj, out_dict, created time, finish time))
@@ -917,6 +926,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.request_metrics_exporter_manager = RequestMetricsExporterManager(
             self.server_args, obj_skip_names, out_skip_names
         )
+        probe_manifest = get_observability().probe_manifest
+        if probe_manifest:
+            from sglang.srt.layers.probe_inference import load_probe_manifest_metadata
+
+            self.probe_names: Optional[Tuple[str, ...]] = load_probe_manifest_metadata(
+                probe_manifest
+            ).identity.names
+        else:
+            self.probe_names = None
 
     def init_weight_update(self):
         # Initial weights status
@@ -1580,6 +1598,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_top_logprobs_num(obj)
             self._validate_logprob_start_len(obj)
             self._validate_token_ids_logprob_rows(obj)
+            if obj.return_probe_scores and not get_observability().probe_manifest:
+                raise ValueError(
+                    "The server is not configured to return probe scores. Launch "
+                    "with --probe-manifest."
+                )
             requested_hidden_mode = get_request_return_hidden_states_mode(
                 obj.return_hidden_states
             )
@@ -1904,6 +1927,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 custom_logit_processor=obj.custom_logit_processor,
                 require_reasoning=obj.require_reasoning,
                 return_hidden_states=obj.return_hidden_states,
+                return_probe_scores=obj.return_probe_scores,
+                return_prompt_probe_scores=obj.return_prompt_probe_scores,
+                reduce_prompt_probe_scores=obj.reduce_prompt_probe_scores,
+                mmp_monitor_names=obj.mmp_monitor_names,
                 return_routed_experts=obj.return_routed_experts,
                 routed_experts_start_len=obj.routed_experts_start_len,
                 return_indexer_topk=obj.return_indexer_topk,
@@ -2883,6 +2910,38 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         freeze_gc("Tokenizer Manager", gc_threshold)
         return None
 
+    @staticmethod
+    def _add_probe_scores_to_meta_info(
+        meta_info: Dict[str, Any],
+        state: ReqState,
+        recv_obj: Union[BatchStrOutput, BatchTokenIDOutput],
+        i: int,
+    ) -> None:
+        """Accumulate one output's probe row chunks without per-step vstack."""
+        for rows_by_req, attr, key in (
+            (recv_obj.output_probe_scores, "probe_scores", "probe_scores"),
+            (
+                recv_obj.output_prompt_probe_scores,
+                "prompt_probe_scores",
+                "prompt_probe_scores",
+            ),
+        ):
+            rows = None if rows_by_req is None else rows_by_req[i]
+            held = getattr(state, attr)
+            if rows is not None:
+                if held is None:
+                    held = []
+                    setattr(state, attr, held)
+                if rows.shape[0] > 0:
+                    held.append(rows)
+            if held is not None:
+                meta_info[key] = held
+        prompt_events_by_req = getattr(recv_obj, "output_probe_prompt_events", None)
+        if prompt_events_by_req is not None and prompt_events_by_req[i] is not None:
+            state.probe_prompt_events = prompt_events_by_req[i]
+        if state.probe_prompt_events is not None:
+            meta_info["probe_prompt_events"] = state.probe_prompt_events
+
     def create_abort_task(self, obj: GenerateReqInput):
         # Abort the request if the client is disconnected.
         async def abort_request():
@@ -3058,6 +3117,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 hidden_states = recv_obj.output_hidden_states[i]
                 if hidden_states is not None:
                     meta_info["hidden_states"] = hidden_states
+            if not isinstance(recv_obj, BatchEmbeddingOutput):
+                self._add_probe_scores_to_meta_info(meta_info, state, recv_obj, i)
             if getattr(recv_obj, "routed_experts", None):
                 val = recv_obj.routed_experts[i]
                 if val is not None:

@@ -10,12 +10,22 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.probe_inference import (
+    PP_PROBE_AGGREGATED_KEY,
+    PP_PROBE_EXTEND_REDUCED_COUNTS_KEY,
+    PP_PROBE_EXTEND_ROW_LENS_KEY,
+    PP_PROBE_FINAL_STATE_KEY,
+    PP_PROBE_PREFIX_LENS_KEY,
+    PP_PROBE_PREFIX_REDUCED_COUNTS_KEY,
+    PP_PROBE_PREFIX_SCORES_KEY,
+)
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -32,7 +42,13 @@ from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_observability,
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -42,7 +58,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import async_d2h, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -74,6 +90,11 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
         and len(batch.reqs) == 1
         and not batch.contains_last_prefill_chunk
         and not batch.return_logprob
+        # The output message carries every chunk's folded probe rows to stage 0.
+        and not (
+            get_observability().probe_manifest
+            and any(req.return_probe_scores for req in batch.reqs)
+        )
     )
 
 
@@ -128,6 +149,9 @@ class PPBatchMetadata:
     unified_forward_done: Optional[torch.cuda.Event] = None
     # Rank-local: recorded on the forward stream after this forward, any pool.
     forward_done: Optional[torch.cuda.Event] = None
+    # Rank-local extend geometry needed to file probe rows on stage 0.
+    extend_input_len_per_req: Optional[List[int]] = None
+    extend_start_per_req: Optional[List[int]] = None
 
 
 class SchedulerPPMixin:
@@ -1067,6 +1091,50 @@ class SchedulerPPMixin:
         add_auxiliary_output_to_pp_tensors(tensor_dict, auxiliary_output)
         if result.routed_experts_output is not None:
             tensor_dict[PP_ROUTED_EXPERTS_KEY] = result.routed_experts_output.topk
+        if (
+            result.logits_output is not None
+            and result.logits_output.probe_aggregated is not None
+            and self._copies_probe_scores(batch)
+        ):
+            tensor_dict[PP_PROBE_AGGREGATED_KEY] = (
+                result.logits_output.probe_aggregated.contiguous()
+            )
+            if result.logits_output.probe_extend_row_lens is not None:
+                tensor_dict[PP_PROBE_EXTEND_ROW_LENS_KEY] = (
+                    result.logits_output.probe_extend_row_lens
+                )
+                tensor_dict[PP_PROBE_EXTEND_REDUCED_COUNTS_KEY] = (
+                    result.logits_output.probe_extend_reduced_prompt_counts
+                )
+            prefix_scores = result.logits_output.probe_prefix_scores
+            if prefix_scores is not None:
+                tensor_dict[PP_PROBE_PREFIX_SCORES_KEY] = (
+                    prefix_scores.aggregated.contiguous()
+                )
+                tensor_dict[PP_PROBE_PREFIX_LENS_KEY] = prefix_scores.lens
+                if prefix_scores.reduced_prompt_counts is not None:
+                    tensor_dict[PP_PROBE_PREFIX_REDUCED_COUNTS_KEY] = (
+                        prefix_scores.reduced_prompt_counts
+                    )
+        if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.probe_identity is not None
+            and batch.forward_mode.is_extend()
+            and self.tp_worker.model_runner.probe_aggregation_manager is not None
+        ):
+            finished_indices = [
+                req.kv.req_pool_idx
+                for req in batch.reqs
+                if req is not batch.chunked_req
+            ]
+            if finished_indices:
+                manager = self.tp_worker.model_runner.probe_aggregation_manager
+                idx_tensor = torch.tensor(
+                    finished_indices, dtype=torch.int64, device=manager.device
+                )
+                tensor_dict[PP_PROBE_FINAL_STATE_KEY] = (
+                    manager._state.index_select(0, idx_tensor).contiguous()
+                )
         return tensor_dict
 
     def _pp_send_dict_to_next_stage(
@@ -1238,6 +1306,35 @@ class SchedulerPPMixin:
         extend_input_len_per_req = None
         extend_logprob_start_len_per_req = None
         routed_experts_rows = pp_outputs.tensors.pop(PP_ROUTED_EXPERTS_KEY, None)
+        is_prefill_pp = self.disaggregation_mode == DisaggregationMode.PREFILL
+        keep_probe_scores = (
+            is_prefill_pp
+            and not self.pp_group.is_last_rank
+            and any(req.mmp_monitor_names for req in batch.reqs)
+        )
+        keep_probe_final_states = (
+            is_prefill_pp
+            and self.pp_group.rank_in_group < self.pp_group.world_size - 2
+        )
+        read_probe_scores = (
+            pp_outputs.tensors.get if keep_probe_scores else pp_outputs.tensors.pop
+        )
+        read_probe_final_states = (
+            pp_outputs.tensors.get
+            if keep_probe_final_states
+            else pp_outputs.tensors.pop
+        )
+        probe_aggregated = read_probe_scores(PP_PROBE_AGGREGATED_KEY, None)
+        probe_extend_row_lens = read_probe_scores(PP_PROBE_EXTEND_ROW_LENS_KEY, None)
+        probe_extend_reduced_counts = read_probe_scores(
+            PP_PROBE_EXTEND_REDUCED_COUNTS_KEY, None
+        )
+        probe_prefix_aggregated = read_probe_scores(PP_PROBE_PREFIX_SCORES_KEY, None)
+        probe_prefix_lens = read_probe_scores(PP_PROBE_PREFIX_LENS_KEY, None)
+        probe_prefix_reduced_counts = read_probe_scores(
+            PP_PROBE_PREFIX_REDUCED_COUNTS_KEY, None
+        )
+        probe_final_states = read_probe_final_states(PP_PROBE_FINAL_STATE_KEY, None)
 
         if (
             batch.return_logprob
@@ -1248,6 +1345,29 @@ class SchedulerPPMixin:
                 extend_input_len_per_req,
                 extend_logprob_start_len_per_req,
             ) = get_logprob_from_pp_outputs(pp_outputs)
+        if extend_input_len_per_req is None:
+            extend_input_len_per_req = mb_metadata.extend_input_len_per_req
+        if probe_aggregated is not None or probe_final_states is not None:
+            if logits_output is None:
+                logits_output = LogitsProcessorOutput(next_token_logits=None)
+            if probe_aggregated is not None:
+                logits_output.probe_aggregated = async_d2h(probe_aggregated)
+                logits_output.probe_extend_row_lens = probe_extend_row_lens
+                logits_output.probe_extend_reduced_prompt_counts = (
+                    probe_extend_reduced_counts
+                )
+            if probe_prefix_aggregated is not None and probe_prefix_lens is not None:
+                from sglang.srt.layers.probe_aggregation.runtime import (
+                    ProbePrefixScores,
+                )
+
+                logits_output.probe_prefix_scores = ProbePrefixScores(
+                    lens=probe_prefix_lens,
+                    aggregated=async_d2h(probe_prefix_aggregated),
+                    reduced_prompt_counts=probe_prefix_reduced_counts,
+                )
+            if probe_final_states is not None:
+                logits_output.probe_final_states = async_d2h(probe_final_states)
         if self.pp_group.is_first_rank:
             observer = self.tp_worker.model_runner.sampling_observer
             auxiliary_output = pop_auxiliary_output_from_pp_tensors(
@@ -1310,6 +1430,7 @@ class SchedulerPPMixin:
                 new_seq_lens=new_seq_lens,
                 speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
                 extend_input_len_per_req=extend_input_len_per_req,
+                extend_start_per_req=mb_metadata.extend_start_per_req,
                 extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
                 can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
                 fpm_timing=mb_metadata.fpm_timing,
@@ -1410,6 +1531,7 @@ class SchedulerPPMixin:
             next_token_ids=pp_outputs["next_token_ids"],
             next_draft_input=next_draft_input,
             extend_input_len_per_req=extend_input_len_per_req,
+            extend_start_per_req=mb_metadata.extend_start_per_req,
             extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
             can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
             fpm_timing=mb_metadata.fpm_timing,
@@ -1968,6 +2090,8 @@ class SchedulerPPMixin:
                     forward_launch=result.forward_launch,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
+                    extend_input_len_per_req=result.extend_input_len_per_req,
+                    extend_start_per_req=result.extend_start_per_req,
                 )
                 if self.pp_group.is_last_rank:
                     # (last rank) buffer the outputs for async batch depth

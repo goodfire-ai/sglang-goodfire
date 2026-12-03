@@ -224,6 +224,11 @@ class MambaCheckpointPool:
             for shape in conv_shapes
         ]
         self.allocator = MambaSlotAllocator(size=num_slots, device=device)
+        self._ckpt_siblings: list = []
+
+    def register_ckpt_sibling(self, sibling) -> None:
+        """Attach a state that mirrors store_from_active / load_to_active."""
+        self._ckpt_siblings.append(sibling)
 
     # ---- lifecycle (delegates to the embedded allocator) ----
 
@@ -250,6 +255,8 @@ class MambaCheckpointPool:
         self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
         for i, c in enumerate(self.conv):
             c[:, ckpt_slots] = cache.conv[i][:, active_slots]
+        for sibling in self._ckpt_siblings:
+            sibling.store_from_active(active_slots, ckpt_slots)
 
     def load_to_active(self, active_mamba_pool, ckpt_slots, active_slots) -> None:
         """Dequantize temporal + copy conv from checkpoint slots into the active pool
@@ -258,6 +265,8 @@ class MambaCheckpointPool:
         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
         for i, c in enumerate(self.conv):
             cache.conv[i][:, active_slots] = c[:, ckpt_slots].to(cache.conv[i].dtype)
+        for sibling in self._ckpt_siblings:
+            sibling.load_to_active(ckpt_slots, active_slots)
 
     @staticmethod
     def estimate_mem_usage_bytes(

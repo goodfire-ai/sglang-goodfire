@@ -54,6 +54,8 @@ class RetractionBackup(NamedTuple):
     pool_transfers: Optional[list[PoolTransfer]] = None
     # Set when the KV pool leaves the recurrent state to the caller.
     mamba_cpu: Any = None
+    # Single probe fold _state row on CPU + slot_length for PD retraction/host-staging.
+    probe_state_cpu: Optional[tuple[torch.Tensor, int]] = None
 
 
 def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
@@ -297,6 +299,8 @@ def backup_kv_cache(
     req_to_token_pool: ReqToTokenPool,
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
     backend: str,
+    *,
+    probe_aggregation_manager: Any = None,
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
     the caller aborts it."""
@@ -312,6 +316,12 @@ def backup_kv_cache(
         return True
     if backend == "cpu_tensor":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
+        if probe_aggregation_manager is not None and req.kv.retraction_backup is not None:
+            req.kv.retraction_backup = req.kv.retraction_backup._replace(
+                probe_state_cpu=probe_aggregation_manager.snapshot_slot_cpu(
+                    req.kv.req_pool_idx
+                )
+            )
         return True
     if backend != "host_pool":
         raise ValueError(f"Unknown retraction backup backend: {backend}")
@@ -319,7 +329,14 @@ def backup_kv_cache(
         return True
 
     unified_cache = cast("UnifiedRadixCache", tree_cache)
-    req.kv.retraction_backup = unified_cache.backup_kv_cache(req)
+    backup = unified_cache.backup_kv_cache(req)
+    if backup is not None and probe_aggregation_manager is not None:
+        backup = backup._replace(
+            probe_state_cpu=probe_aggregation_manager.snapshot_slot_cpu(
+                req.kv.req_pool_idx
+            )
+        )
+    req.kv.retraction_backup = backup
     return req.kv.retraction_backup is not None
 
 
@@ -329,37 +346,57 @@ def restore_kv_cache(
     req_to_token_pool: ReqToTokenPool,
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
     backend: str,
+    *,
+    probe_aggregation_manager: Any = None,
 ) -> None:
+    probe_state_cpu = (
+        None
+        if req.kv.retraction_backup is None
+        else req.kv.retraction_backup.probe_state_cpu
+    )
     if backend == "cpu_tensor":
         req.load_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
-        return
-    if backend != "host_pool":
+    elif backend == "host_pool":
+        if req.seqlen > 1:
+            unified_cache = cast("UnifiedRadixCache", tree_cache)
+            assert req.kv.retraction_backup is not None
+            unified_cache.restore_kv_cache(req, req.kv.retraction_backup)
+            req.kv.retraction_backup = None
+    else:
         raise ValueError(f"Unknown retraction backup backend: {backend}")
-    if req.seqlen <= 1:
-        return
-
-    unified_cache = cast("UnifiedRadixCache", tree_cache)
-    assert req.kv.retraction_backup is not None
-    unified_cache.restore_kv_cache(req, req.kv.retraction_backup)
-    req.kv.retraction_backup = None
+    if probe_aggregation_manager is not None and probe_state_cpu is not None:
+        probe_aggregation_manager.restore_slot(
+            req.kv.req_pool_idx, probe_state_cpu[0], probe_state_cpu[1]
+        )
 
 
 def start_restore_kv_cache(
-    req: Req, tree_cache: BasePrefixCache, *, copy_stream=None
+    req: Req,
+    tree_cache: BasePrefixCache,
+    *,
+    copy_stream=None,
+    probe_aggregation_manager: Any = None,
 ) -> None:
     """``restore_kv_cache`` from the host pool without ordering later work after
     the copy: ``req`` may run once ``req.kv.restore_done_event`` has completed.
     The copy alone runs on ``copy_stream`` when given (see
     `UnifiedRadixCache.start_restore_kv_cache`)."""
-    if req.seqlen <= 1:
-        return
-
-    unified_cache = cast("UnifiedRadixCache", tree_cache)
-    assert req.kv.retraction_backup is not None
-    unified_cache.start_restore_kv_cache(
-        req, req.kv.retraction_backup, copy_stream=copy_stream
+    probe_state_cpu = (
+        None
+        if req.kv.retraction_backup is None
+        else req.kv.retraction_backup.probe_state_cpu
     )
-    req.kv.retraction_backup = None
+    if req.seqlen > 1:
+        unified_cache = cast("UnifiedRadixCache", tree_cache)
+        assert req.kv.retraction_backup is not None
+        unified_cache.start_restore_kv_cache(
+            req, req.kv.retraction_backup, copy_stream=copy_stream
+        )
+        req.kv.retraction_backup = None
+    if probe_aggregation_manager is not None and probe_state_cpu is not None:
+        probe_aggregation_manager.restore_slot(
+            req.kv.req_pool_idx, probe_state_cpu[0], probe_state_cpu[1]
+        )
 
 
 def finish_restore_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:

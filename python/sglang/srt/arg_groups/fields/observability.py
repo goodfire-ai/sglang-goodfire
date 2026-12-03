@@ -234,3 +234,21 @@ class Observability(msgspec.Struct):
         Optional[str],
         "The path of the JSON configuration file for msProbe. If specified, enables msProbe dump.",
     ] = None
+
+    # -------------------------------------------------------------------------
+    # Probe monitoring
+    # -------------------------------------------------------------------------
+    probe_manifest: A[
+        Optional[str],
+        "Local TOML probe manifest (probes.toml), local pack directory, or "
+        "Hugging Face repo spec (e.g. Goodfire/Kimi-K3.1-monitors). Scores "
+        "probes at model taps, folds them with goodfire-inference, and stores "
+        "each token's scalar folded output scores with its KV. Needs the "
+        "`probes` extra.",
+    ] = None
+    mmp_config: A[
+        Optional[str],
+        "Local Model Monitoring Protocol (MMP) TOML file (mmp.toml), local "
+        "pack directory, or Hugging Face repo spec defining monitors and the "
+        "monitor_id and version of each probe they read.",
+    ] = None

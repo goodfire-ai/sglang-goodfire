@@ -206,6 +206,51 @@ def maybe_register_hicache_draft(
         tree_cache.register_sidecar_pool(spec, entry)
 
 
+def register_hicache_probe_rows(
+    *,
+    tree_cache,
+    slot_scores,
+    checkpoint_pool=None,
+) -> None:
+    """Move each KV slot's probe output score row and each checkpoint slot's fold
+    state wherever HiCache moves its KV/Mamba state; every rank registers the
+    pools identically, and non-folding ranks pass None."""
+    from sglang.srt.mem_cache.pool_host.probe import (
+        build_probe_ckpt_pool_entry,
+        build_probe_pool_entry,
+    )
+
+    if tree_cache.cache_controller is None:
+        return
+    host_group = tree_cache.cache_controller.mem_pool_host
+    spec, entry = build_probe_pool_entry(
+        host_group=host_group,
+        slot_scores=slot_scores,
+    )
+    tree_cache.register_sidecar_pool(spec, entry)
+    if entry.host_pool.holds_rows:
+        logger.info(
+            "Probe host output scores: %d HiCache host slots, %d bytes per slot, %.1f MiB "
+            "pinned on the folding rank, none on the others",
+            entry.host_pool.size,
+            entry.host_pool.size_per_token,
+            entry.host_pool.nbytes() / (1 << 20),
+        )
+    ckpt_spec, ckpt_entry = build_probe_ckpt_pool_entry(
+        host_group=host_group,
+        checkpoint_pool=checkpoint_pool,
+    )
+    tree_cache.register_sidecar_pool(ckpt_spec, ckpt_entry)
+    if ckpt_entry.host_pool.holds_rows:
+        logger.info(
+            "Probe host checkpoints: %d HiCache slots, %d bytes per slot, %.1f MiB "
+            "pinned on the folding rank, none on the others",
+            ckpt_entry.host_pool.num_ckpt_slots,
+            ckpt_entry.host_pool.size_per_token,
+            ckpt_entry.host_pool.nbytes() / (1 << 20),
+        )
+
+
 # Host slots a backup-only retraction pool gets, as a fraction of the device
 # pool, with a floor large enough for one maximum-length request.
 BACKUP_ONLY_HICACHE_RATIO = 0.2

@@ -319,6 +319,16 @@ class GenerateReqInput:
     return_hidden_states: Union[
         List[ReturnHiddenStatesMode], ReturnHiddenStatesMode
     ] = False
+    # Whether to return per-token probe scores (--probe-manifest).
+    return_probe_scores: bool = False
+    # With return_probe_scores: whether the prompt's scores come back too. The chat
+    # server clears it for monitored requests that no monitor or client reads.
+    return_prompt_probe_scores: bool = True
+    # With return_prompt_probe_scores: reduce prompt rows on-device to [1, P]
+    # per-probe masked max before D2H and IPC transfer.
+    reduce_prompt_probe_scores: bool = False
+    # Selected prompt-reading monitor names for PD prefill local evaluation.
+    mmp_monitor_names: Optional[List[str]] = None
     # Whether to return captured routed experts
     return_routed_experts: bool = False
     # Absolute start position for returned routings; response covers
@@ -1138,6 +1148,10 @@ class GenerateReqInput:
                 if isinstance(self.return_hidden_states, list)
                 else self.return_hidden_states
             ),
+            return_probe_scores=self.return_probe_scores,
+            return_prompt_probe_scores=self.return_prompt_probe_scores,
+            reduce_prompt_probe_scores=self.reduce_prompt_probe_scores,
+            mmp_monitor_names=self.mmp_monitor_names,
             return_routed_experts=self.return_routed_experts,
             routed_experts_start_len=self.routed_experts_start_len,
             return_indexer_topk=self.return_indexer_topk,
@@ -1326,6 +1340,11 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Probe monitoring; defaulted tail fields (see GenerateReqInput).
+    return_probe_scores: bool = False
+    return_prompt_probe_scores: bool = True
+    mmp_monitor_names: Optional[List[str]] = None
+    reduce_prompt_probe_scores: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1933,6 +1952,14 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
 
+    # Defaulted tail fields: per request, contiguous [k, P] float32 output and
+    # prompt probe rows since its previous output; None when none to send.
+    output_probe_scores: Optional[List[Optional[np.ndarray]]] = None
+    output_prompt_probe_scores: Optional[List[Optional[np.ndarray]]] = None
+    # Precomputed PD prompt monitoring payload {"prompt_events": {...}, "fired": [...]}
+    # emitted once per request on decode.
+    output_probe_prompt_events: Optional[List[Optional[Dict[str, Any]]]] = None
+
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
     """Drops the detokenizer's state of a request that ended outside the output
@@ -2018,6 +2045,12 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+
+    # Defaulted tail fields: per request, contiguous [k, P] float32 output and
+    # prompt probe rows since its previous output; None when none to send.
+    output_probe_scores: Optional[List[Optional[np.ndarray]]] = None
+    output_prompt_probe_scores: Optional[List[Optional[np.ndarray]]] = None
+    output_probe_prompt_events: Optional[List[Optional[Dict[str, Any]]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:

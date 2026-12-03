@@ -25,10 +25,12 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
+from itertools import accumulate
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
@@ -50,6 +52,7 @@ from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
+    ProbeMetadataError,
     ReqToMetadataIdxAllocator,
     TransferBackend,
     build_kv_layer_ids,
@@ -76,6 +79,11 @@ from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indices
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
+from sglang.srt.managers.scheduler_components.probe_rows import (
+    concat_probe_chunks,
+    consume_prefill_probe_rows,
+    probe_host_step,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -111,6 +119,9 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_spec,
+    is_probe_fold_rank,
+    is_probe_stage_driver,
+    is_scheduler_io_rank,
 )
 from sglang.srt.utils import is_npu, rank_consensus_checker
 from sglang.srt.utils.device import async_d2h
@@ -370,6 +381,10 @@ class PrefillBootstrapQueue:
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
+        probe_identity = getattr(self.scheduler, "probe_identity", None)
+        kv_args.probe_pack_hash = (
+            "" if probe_identity is None else probe_identity.checkpoint_hash
+        )
         layer_shard_enabled = getattr(
             self.token_to_kv_pool, "layer_shard_enabled", False
         )
@@ -1219,6 +1234,40 @@ class SchedulerDisaggregationPrefillMixin:
                 batch.reqs, logits_output
             )
 
+        probe_identity = getattr(self, "probe_identity", None)
+        is_io_rank = is_scheduler_io_rank()
+
+        def needs_prompt_probe_rows(req: Req) -> bool:
+            return (
+                req.return_probe_scores
+                and req.return_prompt_probe_scores
+                and (is_io_rank or bool(req.mmp_monitor_names))
+            )
+
+        probe_step = (
+            probe_host_step(logits_output=logits_output)
+            if probe_identity is not None
+            and logits_output is not None
+            and logits_output.probe_aggregated is not None
+            and is_probe_stage_driver()
+            and any(needs_prompt_probe_rows(req) for req in batch.reqs)
+            else None
+        )
+        probe_row_lens = (
+            None
+            if probe_step is None
+            else (probe_step.extend_row_lens or extend_input_len_per_req)
+        )
+        probe_row_offsets = (
+            None
+            if probe_row_lens is None
+            else list(accumulate(probe_row_lens, initial=0))
+        )
+        probe_final_states = (
+            None if logits_output is None else logits_output.probe_final_states
+        )
+        final_state_idx = 0
+
         def advance_logprob_pt(i: int, req: Req) -> None:
             nonlocal logprob_pt
             if not req.return_logprob or extend_input_len_per_req is None:
@@ -1232,6 +1281,8 @@ class SchedulerDisaggregationPrefillMixin:
             zip(batch.reqs, next_token_ids, strict=True)
         ):
             if req is not batch.chunked_req:
+                req_final_state_idx = final_state_idx
+                final_state_idx += 1
                 req.time_stats.set_prefill_finished_time()
 
                 # Its KV never landed: abort instead of sending it to decode.
@@ -1270,6 +1321,25 @@ class SchedulerDisaggregationPrefillMixin:
                         aborted_reqs.append(req)
                     advance_logprob_pt(i, req)
                     continue
+
+                if probe_step is not None and needs_prompt_probe_rows(req):
+                    consume_prefill_probe_rows(
+                        req=req,
+                        index=i,
+                        step=probe_step,
+                        row_offset=probe_row_offsets[i],
+                        nrows=probe_row_lens[i],
+                        pos=result.extend_start_per_req[i],
+                    )
+                if probe_identity is not None and is_probe_stage_driver():
+                    self._capture_probe_handoff(
+                        req,
+                        relayed_final_state=(
+                            None
+                            if probe_final_states is None
+                            else probe_final_states[req_final_state_idx]
+                        ),
+                    )
 
                 req.output_ids.append(next_token_id)
                 if req.grammar is not None:
@@ -1361,6 +1431,16 @@ class SchedulerDisaggregationPrefillMixin:
                     advance_logprob_pt(i, req)
                     req.time_stats.set_last_chunked_prefill_finish_time()
                     continue
+
+                if probe_step is not None and needs_prompt_probe_rows(req):
+                    consume_prefill_probe_rows(
+                        req=req,
+                        index=i,
+                        step=probe_step,
+                        row_offset=probe_row_offsets[i],
+                        nrows=probe_row_lens[i],
+                        pos=result.extend_start_per_req[i],
+                    )
 
                 if req.return_logprob:
                     extend_logprob_start_len = extend_logprob_start_len_per_req[i]
@@ -1783,6 +1863,136 @@ class SchedulerDisaggregationPrefillMixin:
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
 
+    def _capture_probe_handoff(
+        self: Scheduler,
+        req: Req,
+        *,
+        relayed_final_state: Optional[torch.Tensor],
+    ) -> None:
+        """Snapshot post-prefill fold state and evaluate any prompt-reading
+        monitors locally on the stage driver before KV transfer."""
+        prompt_len = len(req.origin_input_ids)
+        last_token_id = int(req.origin_input_ids[-1])
+        if is_probe_fold_rank():
+            manager = self.tp_worker.model_runner.probe_aggregation_manager
+            assert manager is not None
+            state_cpu, slot_len = manager.snapshot_slot_cpu(req.kv.req_pool_idx)
+            if slot_len != prompt_len:
+                raise RuntimeError(
+                    f"req {req.rid}: probe fold state is at {slot_len}, "
+                    f"expected prompt_len={prompt_len}"
+                )
+        else:
+            if relayed_final_state is None:
+                raise RuntimeError(
+                    f"req {req.rid}: missing relayed post-prefill probe state "
+                    "from last PP stage"
+                )
+            state_cpu = (
+                relayed_final_state.detach()
+                .to(device="cpu", dtype=torch.float32)
+                .contiguous()
+            )
+
+        prompt_events: Dict[str, float] = {}
+        fired: List[str] = []
+        if req.mmp_monitor_names:
+            from sglang.srt.entrypoints.openai.mmp import evaluate_prompt_monitors
+
+            prompt_monitors = [
+                self.mmp_monitors_by_name[name]
+                for name in req.mmp_monitor_names
+                if name in self.mmp_monitors_by_name
+            ]
+            if prompt_monitors:
+                probe_names = req.probe_identity.names
+                prompt_events, fired = evaluate_prompt_monitors(
+                    prompt_monitors,
+                    concat_probe_chunks(req.prompt_probe_scores, len(probe_names)),
+                    prompt_len,
+                    probe_names=probe_names,
+                    prompt_reduced=bool(
+                        getattr(req, "reduce_prompt_probe_scores", False)
+                    ),
+                )
+        req._probe_handoff = (
+            state_cpu,
+            prompt_len,
+            last_token_id,
+            prompt_events,
+            fired,
+        )
+
+    def _set_probe_metadata_buf(self: Scheduler, req: Req) -> None:
+        """Populate MetadataBuffers probe slots on the last prefill chunk and
+        replicate across intra-stage TP ranks so heterogeneous prefill_tp >
+        decode_tp never races zeroed probe buffers."""
+        if getattr(self, "probe_identity", None) is None:
+            return
+        idx = req.metadata_buffer_index
+        bufs = self.disagg_metadata_buffers
+        error: Optional[ProbeMetadataError] = None
+        if is_probe_stage_driver():
+            if req._probe_handoff is None:
+                error = ProbeMetadataError(
+                    f"req {req.rid}: missing post-prefill probe handoff state"
+                )
+            else:
+                state_cpu, prompt_len, last_token_id, prompt_events, fired = (
+                    req._probe_handoff
+                )
+                try:
+                    bufs.set_probe_data(
+                        idx,
+                        state=state_cpu,
+                        prefix_len=prompt_len,
+                        last_token_id=last_token_id,
+                        prompt_events=prompt_events,
+                        fired=fired,
+                    )
+                except ProbeMetadataError as exc:
+                    error = exc
+
+        if get_parallel().attn_tp_size > 1:
+            assert (
+                bufs.probe_meta is not None
+                and bufs.probe_state is not None
+                and bufs.probe_prompt_events is not None
+            )
+            src = self.attn_tp_group.ranks[0]
+            group = self.attn_tp_cpu_group
+            is_cpu = bufs.probe_meta.device.type == "cpu"
+            meta_cpu = bufs.probe_meta[idx] if is_cpu else bufs.probe_meta[idx].cpu()
+            if is_probe_stage_driver() and error is not None:
+                meta_cpu.zero_()
+                meta_cpu[3] = -1
+            dist.broadcast(meta_cpu, src=src, group=group)
+            if int(meta_cpu[3].item()) < 0:
+                raise error or ProbeMetadataError(
+                    f"req {req.rid}: probe metadata serialization failed on driver rank"
+                )
+            state_cpu = bufs.probe_state[idx] if is_cpu else bufs.probe_state[idx].cpu()
+            dist.broadcast(state_cpu, src=src, group=group)
+            payload_len = int(meta_cpu[2].item())
+            events_cpu = None
+            if payload_len > 0:
+                events_cpu = (
+                    bufs.probe_prompt_events[idx, :payload_len]
+                    if is_cpu
+                    else bufs.probe_prompt_events[idx, :payload_len].cpu()
+                )
+                dist.broadcast(events_cpu, src=src, group=group)
+            if not is_cpu and not is_probe_stage_driver():
+                bufs.probe_state[idx].copy_(state_cpu)
+                if events_cpu is not None:
+                    bufs.probe_prompt_events[idx, :payload_len].copy_(events_cpu)
+                bufs.probe_meta[idx].copy_(meta_cpu)
+                torch.get_device_module(bufs.probe_state.device).current_stream(
+                    bufs.probe_state.device
+                ).synchronize()
+        elif error is not None:
+            raise error
+
     def _send_kv_chunk(
         self: Scheduler,
         req: Req,
@@ -1857,8 +2067,10 @@ class SchedulerDisaggregationPrefillMixin:
         if last_chunk:
             try:
                 self.disagg_metadata_buffers.set_buf(req)
-            except CustomizedInfoError as exc:
-                # customized_info may be unserializable or exceed the transfer buffer.
+                self._set_probe_metadata_buf(req)
+            except (CustomizedInfoError, ProbeMetadataError) as exc:
+                # customized_info or probe prompt_events may be unserializable
+                # or exceed the fixed-size transfer buffer; fail closed.
                 req.customized_info = None
                 prepare_abort(
                     req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR
@@ -2131,6 +2343,7 @@ class SchedulerDisaggregationPrefillMixin:
             if req.return_sampling_mask:
                 req.sampling_mask_rows.take()
         req.reset_for_retract()
+        req._probe_handoff = None
         req.output_ids = array("q")
         req.customized_info = None
         req.start_send_idx = 0

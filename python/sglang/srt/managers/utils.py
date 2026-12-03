@@ -136,6 +136,9 @@ class GenerationBatchResult:
     # For output processing
     extend_input_len_per_req: Optional[List[int]] = None
     extend_logprob_start_len_per_req: Optional[List[int]] = None
+    # absolute position (cached prefix included) of each req's first extend row;
+    # probe scores need it to split prompt rows from output rows.
+    extend_start_per_req: Optional[List[int]] = None
 
     # For overlap scheduling
     copy_done: Optional[Union[torch.cuda.Event, HostCopyDone]] = None
@@ -234,7 +237,13 @@ class GenerationBatchResult:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
     @torch.profiler.record_function("copy_result_to_cpu")
-    def copy_to_cpu(self, return_logprob: bool, return_hidden_states: bool = True):
+    def copy_to_cpu(
+        self,
+        return_logprob: bool,
+        return_hidden_states: bool = True,
+        *,
+        copy_probe_scores: bool = False,
+    ):
         """Copy tensors to CPU in overlap scheduling.
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
@@ -262,6 +271,16 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
+        if copy_probe_scores:
+            # raw probe_scores stay on the device: the host only reads the fold.
+            aggregated = self.logits_output.probe_aggregated
+            prefix_scores = self.logits_output.probe_prefix_scores
+            if aggregated is not None:
+                self.logits_output.probe_aggregated = _async_d2h(aggregated)
+            if prefix_scores is not None:
+                self.logits_output.probe_prefix_scores = msgspec.structs.replace(
+                    prefix_scores, aggregated=_async_d2h(prefix_scores.aggregated)
+                )
         self.next_token_ids = _async_d2h(self.next_token_ids)
 
         if self.accept_lens is not None:

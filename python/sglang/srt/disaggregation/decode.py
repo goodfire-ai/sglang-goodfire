@@ -66,9 +66,11 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
+    PROBE_META_FLAG_VALID,
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
+    ProbeMetadataError,
     ReqToMetadataIdxAllocator,
     TransferBackend,
     _is_fake_transfer,
@@ -843,6 +845,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
+        probe_identity = getattr(self.scheduler, "probe_identity", None)
+        kv_args.probe_pack_hash = (
+            "" if probe_identity is None else probe_identity.checkpoint_hash
+        )
         transfer_kv_pool = (
             self.scheduler.hisparse_coordinator.mem_pool_host
             if self.scheduler.enable_hisparse
@@ -1417,6 +1423,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.req_to_token_pool,
                 self.token_to_kv_pool_allocator,
                 get_disagg().disaggregation_decode_retraction_backup,
+                probe_aggregation_manager=self.scheduler.tp_worker.model_runner.probe_aggregation_manager,
             )
 
         move(resumed_reqs, dst)
@@ -3476,6 +3483,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
         self._commit_hicache_local_restore_to_req(decode_req)
 
+        if getattr(self.scheduler, "probe_identity", None) is not None:
+            if not self._commit_probe_handoff(decode_req, idx):
+                return
+
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
         # prefill's sampled token is dropped.
@@ -3562,6 +3573,96 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.kv_receiver = None
         decode_req.req.time_stats.set_wait_queue_entry_time()
         return
+
+    def _commit_probe_handoff(self, decode_req: DecodeRequest, idx: int) -> bool:
+        """Verify and restore prefill's probe fold state and prompt monitor
+        payload from MetadataBuffers. Returns False if aborted on mismatch."""
+        req = decode_req.req
+        if decode_req.is_rebootstrap:
+            expected_prefix_len = len(req.origin_input_ids) + len(req.output_ids) - 1
+            expected_last_token_id = (
+                int(req.output_ids[-2])
+                if len(req.output_ids) >= 2
+                else int(req.origin_input_ids[-1])
+            )
+        else:
+            expected_prefix_len = len(req.origin_input_ids)
+            expected_last_token_id = int(req.origin_input_ids[-1])
+
+        manager = self.scheduler.tp_worker.model_runner.probe_aggregation_manager
+        if _is_fake_transfer(req):
+            if manager is not None:
+                if decode_req.host_staged and req.kv.retraction_backup is not None:
+                    req.kv.retraction_backup = req.kv.retraction_backup._replace(
+                        probe_state_cpu=(
+                            manager._initial_state[0].detach().cpu().clone(),
+                            expected_prefix_len,
+                        )
+                    )
+                else:
+                    manager.reset_slot_to_initial(
+                        req.kv.req_pool_idx, expected_prefix_len
+                    )
+            return True
+
+        try:
+            state_row, prefix_len, last_token_id, prompt_events_payload, flags = (
+                self.metadata_buffers.get_probe_data(idx)
+            )
+        except ProbeMetadataError as exc:
+            logger.error(
+                "Probe metadata decode failed for req %s (idx=%d): %s",
+                req.rid,
+                idx,
+                exc,
+            )
+            prepare_abort(
+                req,
+                f"Probe metadata corruption: {exc}",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            return False
+
+        if (
+            flags != PROBE_META_FLAG_VALID
+            or prefix_len != expected_prefix_len
+            or last_token_id != expected_last_token_id
+        ):
+            logger.error(
+                "Probe metadata mismatch for req %s (idx=%d): got "
+                "(prefix_len=%d, last_token_id=%d, flags=%d), expected "
+                "(prefix_len=%d, last_token_id=%d, flags=%d)",
+                req.rid,
+                idx,
+                prefix_len,
+                last_token_id,
+                flags,
+                expected_prefix_len,
+                expected_last_token_id,
+                PROBE_META_FLAG_VALID,
+            )
+            prepare_abort(
+                req,
+                "Probe metadata validation failed: prefix_len or last_token_id mismatch",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            return False
+
+        if not decode_req.is_rebootstrap and prompt_events_payload is not None:
+            req.probe_prompt_events = prompt_events_payload
+
+        if manager is not None:
+            if decode_req.host_staged and req.kv.retraction_backup is not None:
+                req.kv.retraction_backup = req.kv.retraction_backup._replace(
+                    probe_state_cpu=(state_row.cpu().clone(), prefix_len)
+                )
+            else:
+                manager.restore_slot(req.kv.req_pool_idx, state_row, prefix_len)
+        return True
 
     def _pollers(self) -> list:
         if self.scheduler.enable_decode_hicache:
@@ -4500,6 +4601,7 @@ class SchedulerDisaggregationDecodeMixin:
                 req,
                 self.tree_cache,
                 copy_stream=forward_stream if on_forward else None,
+                probe_aggregation_manager=self.tp_worker.model_runner.probe_aggregation_manager,
             )
 
     def _host_restores_ready(self: Scheduler) -> set[int]:

@@ -520,6 +520,20 @@ def is_scheduler_io_rank() -> bool:
     )
 
 
+def is_probe_stage_driver() -> bool:
+    """Whether this rank is the attention-TP/CP driver on its pipeline stage
+    (installs local probe taps and relays probe intermediates over PP)."""
+    parallel = get_parallel()
+    return parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
+
+
+def is_probe_fold_rank() -> bool:
+    """Whether this rank runs the GPU probe fold and owns ProbeOutputScores and
+    ProbeCheckpointPool: the last pipeline stage's attention-TP/CP driver."""
+    parallel = get_parallel()
+    return parallel.pp_rank == parallel.pp_size - 1 and is_probe_stage_driver()
+
+
 def is_control_broadcast_local() -> bool:
     """Whether each attention-DP group leader receives control requests from
     the DP controller and broadcasts them within its group, instead of the

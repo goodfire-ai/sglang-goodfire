@@ -1,0 +1,8 @@
+FROM lmsysorg/sglang:nightly-dev-cu13-20261122-e96e9675
+
+COPY python/ /sgl-workspace/sglang/python/
+
+RUN uv pip install --no-cache "setuptools-scm>=8.0" "safetensors>=0.4" "huggingface-hub>=0.20" "fastsafetensors" \
+    && SGLANG_BUILD_RUST_EXTS=none uv pip install --no-cache --no-build-isolation --no-deps -e /sgl-workspace/sglang/python \
+    && uv pip install --no-cache --no-deps \
+        "goodfire-inference @ git+https://github.com/goodfire-ai/goodfire-inference.git@7d9140a1ffc787af5e59f303437c4ea2d612d9bd"

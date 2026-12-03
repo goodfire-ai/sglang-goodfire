@@ -136,6 +136,7 @@ from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.moe import initialize_moe_config
+from sglang.srt.layers.probe_types import ProbeIdentity
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
@@ -189,6 +190,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqOutput,
     MMInputsProcessError,
     OpenSessionReqInput,
+    OpenSessionReqOutput,
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PluginWeightUpdateReqInput,
@@ -520,6 +522,11 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    # The installed probe pack's identity (init_probe_identity); None without
+    # --probe-manifest, and for Scheduler.__new__ test doubles.
+    probe_identity: Optional[ProbeIdentity] = None
+    # Deployed MMP monitors keyed by name on PD prefill for local prompt evaluation.
+    mmp_monitors_by_name: Dict[str, Any] = {}
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
@@ -700,6 +707,7 @@ class Scheduler(
                 cache_controller.forward_on_fence_stream = self.enable_overlap
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
+        self.init_probe_identity()
 
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
             c.attach_radix_cache(self.tree_cache)
@@ -1737,6 +1745,7 @@ class Scheduler(
                 max_top_logprobs_num=get_disagg().disaggregation_max_top_logprobs_num,
                 output_dsa_topk_indices_dim=output_dsa_topk_indices_dim,
                 kv_checksum_enabled=get_disagg().disaggregation_enable_kv_checksum,
+                probe_state_width=self.tp_worker.model_runner.probe_state_width,
             )
 
             # The decode requests polling kv cache
@@ -1780,6 +1789,7 @@ class Scheduler(
                 max_top_logprobs_num=get_disagg().disaggregation_max_top_logprobs_num,
                 output_dsa_topk_indices_dim=output_dsa_topk_indices_dim,
                 kv_checksum_enabled=get_disagg().disaggregation_enable_kv_checksum,
+                probe_state_width=self.tp_worker.model_runner.probe_state_width,
             )
 
             self.disagg_prefill_bootstrap_queue = PrefillBootstrapQueue(
@@ -2964,6 +2974,44 @@ class Scheduler(
             req_to_token_pool=self.req_to_token_pool,
         )
 
+    def init_probe_identity(self) -> None:
+        """Probe identity of the installed probe pack and the HiCache pools for
+        output scores and fold checkpoints."""
+        runner = self.tp_worker.model_runner
+        manager = runner.probe_aggregation_manager
+        self.probe_identity = runner.probe_identity
+        self.mmp_monitors_by_name = {}
+        if (
+            self.probe_identity is not None
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_observability().mmp_config is not None
+        ):
+            from sglang.srt.entrypoints.openai.mmp import load_mmp_config
+
+            mmp_cfg = load_mmp_config(get_observability().mmp_config)
+            self.mmp_monitors_by_name = {
+                m.name: m for m in (mmp_cfg.monitors or ())
+            }
+        if self.probe_identity is not None and self.enable_hierarchical_cache:
+            # every rank registers the HiCache pools identically; only the folding rank holds rows.
+            kv_cache_builder.register_hicache_probe_rows(
+                tree_cache=self.tree_cache,
+                slot_scores=None if manager is None else manager.slot_scores,
+                checkpoint_pool=None if manager is None else manager.checkpoint_pool,
+            )
+        if manager is not None:
+            slot_scores = manager.slot_scores
+            ckpt_pool = manager.checkpoint_pool
+            logger.info(
+                f"Probe output scores: {slot_scores.num_slots} KV slots, "
+                f"{slot_scores.n_outputs} scalar columns ({slot_scores.row_bytes} "
+                f"bytes per slot), {slot_scores.nbytes() / (1 << 20):.1f} MiB; "
+                f"Probe checkpoint pool: {ckpt_pool.num_slots} slots "
+                f"({ckpt_pool.row_bytes} bytes per slot), "
+                f"{ckpt_pool.nbytes() / (1 << 20):.1f} MiB on the folding rank, "
+                "none on the others"
+            )
+
     def init_output_streamer(self) -> None:
         self.output_streamer = self.get_output_streamer_class()(
             send_to_detokenizer=self.ipc_channels.send_to_detokenizer,
@@ -2978,6 +3026,7 @@ class Scheduler(
             ),
             rust_server=self.rust_server,
             uocr_runtime=self.uocr_runtime,
+            probes_installed=self.probe_identity is not None,
         )
 
     def get_output_streamer_class(self) -> type[SchedulerOutputStreamer]:
@@ -3018,6 +3067,7 @@ class Scheduler(
             penalty_status_pool=self.penalty_status_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            probe_aggregation_manager=self.tp_worker.model_runner.probe_aggregation_manager,
         )
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
@@ -3063,6 +3113,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            probe_folds=is_scheduler_io_rank() and self.probe_identity is not None,
         )
 
     def init_internal_state(self) -> None:
@@ -3358,7 +3409,17 @@ class Scheduler(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
     ) -> Req:
         """Extension point for request-local state, including session requests."""
-        return Req(*args, **kwargs)
+        req = Req(*args, **kwargs)
+        if self.probe_identity is not None:
+            req.bind_probe_identity(self.probe_identity)
+        return req
+
+    def _copies_probe_scores(self, batch: ScheduleBatch) -> bool:
+        """Whether a forward's folded probe rows go to the host: some request
+        in the batch returns them."""
+        return self.probe_identity is not None and any(
+            req.return_probe_scores for req in batch.reqs
+        )
 
     def handle_generate_request(
         self,
@@ -3423,6 +3484,10 @@ class Scheduler(
                 custom_logit_processor=recv_req.custom_logit_processor,
                 require_reasoning=recv_req.require_reasoning,
                 return_hidden_states=recv_req.return_hidden_states,
+                return_probe_scores=recv_req.return_probe_scores,
+                return_prompt_probe_scores=recv_req.return_prompt_probe_scores,
+                reduce_prompt_probe_scores=recv_req.reduce_prompt_probe_scores,
+                mmp_monitor_names=recv_req.mmp_monitor_names,
                 return_routed_experts=recv_req.return_routed_experts,
                 routed_experts_start_len=recv_req.routed_experts_start_len,
                 return_indexer_topk=recv_req.return_indexer_topk,
@@ -5558,6 +5623,7 @@ class Scheduler(
                                 batch_result.copy_to_cpu(
                                     return_logprob=batch.return_logprob,
                                     return_hidden_states=batch.return_hidden_states,
+                                    copy_probe_scores=self._copies_probe_scores(batch),
                                 )
                             else:
                                 self._copy_result_to_cpu(batch_result, batch)
@@ -5672,6 +5738,7 @@ class Scheduler(
                         batch_result.copy_to_cpu(
                             return_logprob=batch.return_logprob,
                             return_hidden_states=batch.return_hidden_states,
+                            copy_probe_scores=self._copies_probe_scores(batch),
                         )
             else:
                 kwargs = (
@@ -5718,12 +5785,23 @@ class Scheduler(
             # These 2 values are needed for processing the output, but the values can be
             # modified by overlap schedule. So we have to copy them here so that
             # we can use the correct values in output processing.
-            if batch.return_logprob or batch.return_hidden_states:
+            if (
+                batch.return_logprob
+                or batch.return_hidden_states
+                or self.probe_identity is not None
+            ):
                 batch_result.extend_input_len_per_req = (
                     list(batch.extend_lens) if batch.forward_mode.is_extend() else None
                 )
             else:
                 batch_result.extend_input_len_per_req = None
+            # the absolute position each req's probe rows start at, as the forward
+            # saw it: prefix_lens includes the reused KV prefix.
+            batch_result.extend_start_per_req = (
+                list(batch.prefix_lens)
+                if self.probe_identity is not None and batch.forward_mode.is_extend()
+                else None
+            )
 
             if batch.return_logprob:
                 batch_result.extend_logprob_start_len_per_req = (
@@ -5869,6 +5947,7 @@ class Scheduler(
         result.copy_to_cpu(
             return_logprob=batch.return_logprob,
             return_hidden_states=batch.return_hidden_states,
+            copy_probe_scores=self._copies_probe_scores(batch),
         )
 
     def _copy_result_to_cpu(
@@ -5880,10 +5959,12 @@ class Scheduler(
         for. Under Confidential Computing the copy would block this thread until
         the forward is done, so the worker issues it from its own thread instead.
         """
+        copies_probe_scores = self._copies_probe_scores(batch)
         copy_fn = partial(
             batch_result.copy_to_cpu,
             return_logprob=batch.return_logprob,
             return_hidden_states=batch.return_hidden_states,
+            copy_probe_scores=copies_probe_scores,
         )
         self.copy_stream.wait_stream(self.forward_stream)
         if batch_result.side_stream_done is not None:
@@ -5891,10 +5972,15 @@ class Scheduler(
         with self.copy_stream_ctx:
             if not self.enable_async_d2h_copy:
                 copy_fn()
-            elif batch.return_hidden_states or batch.spec_algorithm.is_dspark():
+            elif (
+                batch.return_hidden_states
+                or copies_probe_scores
+                or batch.spec_algorithm.is_dspark()
+            ):
                 # Hidden states and the DSpark accept lengths are views of CUDA
                 # graph buffers that the next replay rewrites; only a copy queued
-                # right behind this forward reads them in time.
+                # right behind this forward reads them in time. Probe folds are
+                # copied the same way.
                 copy_fn()
             else:
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
@@ -7008,9 +7094,18 @@ class Scheduler(
         return ExpertDistributionReqOutput()
 
     def open_session(self, recv_req: OpenSessionReqInput):
-        output = self.session_controller.open(recv_req)
-        if output.success and self.enable_session_radix_cache:
-            self.tree_cache.open_radix_session(recv_req.session_id)
+        if recv_req.streaming and self.probe_identity is not None:
+            # a streaming session reuses its KV without a radix match, which is
+            # where a request learns the prefix whose probe checkpoint it resumes.
+            logger.warning(
+                f"Streaming session {recv_req.session_id} rejected: streaming "
+                "sessions are not supported with probe inference"
+            )
+            output = OpenSessionReqOutput(session_id=recv_req.session_id, success=False)
+        else:
+            output = self.session_controller.open(recv_req)
+            if output.success and self.enable_session_radix_cache:
+                self.tree_cache.open_radix_session(recv_req.session_id)
         if (
             get_parallel().pp_rank == 0
             and get_parallel().tp_rank == 0

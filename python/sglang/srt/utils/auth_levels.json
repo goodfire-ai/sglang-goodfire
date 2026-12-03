@@ -43,6 +43,7 @@
   "/metrics/": "normal",
   "/metrics/{path:path}": "normal",
   "/model_info": "normal",
+  "/monitors": "normal",
   "/open_session": "normal",
   "/openapi.json": "normal",
   "/parse_function_call": "normal",

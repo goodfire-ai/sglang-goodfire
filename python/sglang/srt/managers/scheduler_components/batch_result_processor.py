@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
+from itertools import accumulate
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -28,6 +29,12 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.scheduler_components.probe_rows import (
+    ProbeHostStep,
+    consume_decode_probe_rows,
+    consume_prefill_probe_rows,
+    probe_host_step,
+)
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -186,6 +193,9 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    # Whether this rank folds probe scores: only the one that sends outputs
+    # (folds_probe_scores); the others file no probe rows.
+    probe_folds: bool = False
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -434,6 +444,17 @@ class SchedulerBatchResultProcessor:
             materialize_typed_customized_info(logits_output)
 
             self._validate_pp_skip_output_comm(batch, result, still_in_batch_rows)
+            probe_step = self._probe_host_step(batch, logits_output)
+            probe_row_lens = (
+                None
+                if probe_step is None
+                else (probe_step.extend_row_lens or extend_input_len_per_req)
+            )
+            probe_row_offsets = (
+                None
+                if probe_row_lens is None
+                else list(accumulate(probe_row_lens, initial=0))
+            )
 
             hidden_state_offset = 0
             prefill_hidden_capture_mode = self._get_prefill_hidden_capture_mode(
@@ -491,6 +512,17 @@ class SchedulerBatchResultProcessor:
                             store=False,
                         )
                     continue
+
+                # file every chunk's probe rows, a gathered prefix first.
+                if probe_step is not None:
+                    consume_prefill_probe_rows(
+                        req=req,
+                        index=i,
+                        step=probe_step,
+                        row_offset=probe_row_offsets[i],
+                        nrows=probe_row_lens[i],
+                        pos=result.extend_start_per_req[i],
+                    )
 
                 if not is_middle_chunk:
                     req.time_stats.set_prefill_finished_time()
@@ -809,7 +841,11 @@ class SchedulerBatchResultProcessor:
                     for req, row_still_in_batch in zip(batch.reqs, still_in_batch_rows)
                     if row_still_in_batch
                 )
-                if not has_consumed_output and len(batch.reqs) > 0:
+                if (
+                    not has_consumed_output
+                    and len(batch.reqs) > 0
+                    and not any(req.return_probe_scores for req in batch.reqs)
+                ):
                     chunked = batch.chunked_req
                     logger.warning(
                         f"PP non-skip output comm: no req consumed next_token_ids. "
@@ -862,6 +898,15 @@ class SchedulerBatchResultProcessor:
                 f"Unexpected hidden states capture mode: {capture_hidden_mode}"
             )
         return hidden_state_offset
+
+    def _probe_host_step(
+        self, batch: ScheduleBatch, logits_output: Optional[LogitsProcessorOutput]
+    ) -> Optional[ProbeHostStep]:
+        if not self.probe_folds or not any(
+            req.return_probe_scores for req in batch.reqs
+        ):
+            return None
+        return probe_host_step(logits_output=logits_output)
 
     @staticmethod
     def _append_decode_hidden_states(
@@ -1175,6 +1220,7 @@ class SchedulerBatchResultProcessor:
         )
         self.materialize_sampling_mask_output(batch.reqs, logits_output)
         materialize_typed_customized_info(logits_output)
+        probe_step = self._probe_host_step(batch, logits_output)
 
         next_token_ids, next_token_logprobs = self._normalize_decode_outputs(
             batch=batch,
@@ -1279,6 +1325,15 @@ class SchedulerBatchResultProcessor:
                     hidden_states=logits_output.hidden_states,
                     start=start,
                     accept_len=accept_len,
+                )
+
+            if probe_step is not None:
+                consume_decode_probe_rows(
+                    req=req,
+                    index=i,
+                    step=probe_step,
+                    accept_len=len(next_token_id),
+                    stride=_get_speculative_output_stride(result) if is_spec else 1,
                 )
 
             if req.grammar is not None:

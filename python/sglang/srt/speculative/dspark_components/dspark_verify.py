@@ -549,6 +549,15 @@ class TargetVerifyExecutor:
                     fill_value=0.0,
                     verify_num_draft_tokens=stride,
                 )
+        # the result processor slices probe rows as [i * stride, + accept), so the
+        # ragged rows are scattered like the logits; a graph replay leaves them compact
+        if logits_output.probe_scores is not None and not full_block:
+            logits_output.probe_scores = ScatterCompactToStrided.execute(
+                compact=logits_output.probe_scores,
+                layout=layout,
+                fill_value=0.0,
+                verify_num_draft_tokens=stride,
+            )
         logits_output.next_token_logits = strided_logits
         logits_output.hidden_states = hidden_strided
         return target_verify, hidden_strided

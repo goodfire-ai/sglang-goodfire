@@ -15,6 +15,7 @@ from typing import (
     Optional,
 )
 
+import numpy as np
 import torch
 import zmq
 
@@ -36,6 +37,10 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.req_types import BaseFinishReason
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
+from sglang.srt.managers.scheduler_components.probe_rows import (
+    slice_probe_chunks,
+    take_probe_chunks_cursor,
+)
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.runtime_context import (
     get_observability,
@@ -104,6 +109,8 @@ class SchedulerOutputStreamer:
     # Set when the scheduler first defers a response; see deferred_output.
     defer_outputs: bool = False
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    # Whether requests carry probe rows (--probe-manifest).
+    probes_installed: bool = False
     _test_stream_output_count: int = 0
     output_sink: OutputSink = field(init=False)
     enable_metrics: bool = field(init=False)
@@ -269,6 +276,9 @@ class SchedulerOutputStreamer:
         return_hidden_states = any(
             req.return_hidden_states for req in reqs if req is not skip_req
         )
+        return_probe_scores = self.probes_installed and any(
+            req.return_probe_scores for req in reqs if req is not skip_req
+        )
         return_routed_experts = any(
             req.return_routed_experts for req in reqs if req is not skip_req
         )
@@ -282,6 +292,7 @@ class SchedulerOutputStreamer:
         acc = _GenerationStreamAccumulator(
             return_logprob=return_logprob,
             return_hidden_states=return_hidden_states,
+            return_probe_scores=return_probe_scores,
             return_routed_experts=return_routed_experts,
             return_indexer_topk=return_indexer_topk,
             return_sampling_mask=return_sampling_mask,
@@ -457,6 +468,7 @@ class _GenerationStreamAccumulator:
     return_routed_experts: bool
     return_indexer_topk: bool
     return_sampling_mask: bool = False
+    return_probe_scores: bool = False
     spec_algorithm: Any
     disaggregation_mode: DisaggregationMode
     default_stream_interval: int
@@ -498,6 +510,9 @@ class _GenerationStreamAccumulator:
     weight_versions: list = field(default_factory=list)
     prefill_weight_versions: list = field(default_factory=list)
     output_hidden_states: Optional[list] = None
+    output_probe_scores: Optional[list] = None
+    output_prompt_probe_scores: Optional[list] = None
+    output_probe_prompt_events: Optional[list] = None
     routed_experts: Optional[list] = None
     indexer_topk: Optional[list] = None
     customized_info: dict = field(default_factory=dict)
@@ -548,6 +563,9 @@ class _GenerationStreamAccumulator:
             self.video_tokens = []
         if self.return_hidden_states:
             self.output_hidden_states = []
+        if self.return_probe_scores:
+            self.output_probe_scores = []
+            self.output_prompt_probe_scores = []
         if self.return_routed_experts:
             self.routed_experts = []
         if self.return_indexer_topk:
@@ -843,6 +861,8 @@ class _GenerationStreamAccumulator:
                     self.output_hidden_states.append(hs)
             else:
                 self.output_hidden_states.append(None)
+        if self.return_probe_scores:
+            self._append_probe_rows(req)
         if self.return_routed_experts:
             self.routed_experts.append(
                 req.routed_experts if req.return_routed_experts else None
@@ -883,6 +903,88 @@ class _GenerationStreamAccumulator:
                     if self.is_request_level_customized_info_key(key)
                     else [None] * current_output_len
                 )
+
+    def _append_probe_rows(self, req: Req) -> None:
+        """The probe rows since the request's previous output; the tokenizer
+        manager accumulates them."""
+        if not req.return_probe_scores:
+            self.output_probe_scores.append(None)
+            self.output_prompt_probe_scores.append(None)
+            if self.output_probe_prompt_events is not None:
+                self.output_probe_prompt_events.append(None)
+            return
+        if req.probe_prompt_events is not None and not req.sent_probe_prompt_events:
+            if self.output_probe_prompt_events is None:
+                self.output_probe_prompt_events = [None] * (len(self.rids) - 1)
+            self.output_probe_prompt_events.append(req.probe_prompt_events)
+            req.sent_probe_prompt_events = True
+        elif self.output_probe_prompt_events is not None:
+            self.output_probe_prompt_events.append(None)
+        # probe_scores[k] describes output token k; a finished request sends no row
+        # for its terminal token, nor for tokens a spec verify trimmed after it.
+        n_cols = len(req.probe_identity.names)
+        end = req.probe_scores_len
+        if req.finished():
+            end = min(end, max(len(req.output_ids_through_stop) - 1, 0))
+        start = req.send_probe_rows_offset
+        if end < start:
+            raise RuntimeError(
+                f"req {req.rid}: {start} probe rows were streamed but only {end} remain"
+            )
+        if end > start:
+            delta, req._send_probe_chunk_idx, req._send_probe_chunk_off = (
+                take_probe_chunks_cursor(
+                    req.probe_scores,
+                    end - start,
+                    req._send_probe_chunk_idx,
+                    req._send_probe_chunk_off,
+                    n_cols,
+                )
+            )
+            self.output_probe_scores.append(delta)
+        elif start == 0:
+            self.output_probe_scores.append(np.empty((0, n_cols), dtype=np.float32))
+        else:
+            self.output_probe_scores.append(None)
+        req.send_probe_rows_offset = end
+        if not req.return_prompt_probe_scores:
+            self.output_prompt_probe_scores.append(None)
+            return
+        if req.reduce_prompt_probe_scores:
+            if (
+                req.send_prompt_probe_rows_offset == 0
+                and req.prompt_probe_scores_len == len(req.origin_input_ids)
+                and req.prompt_probe_scores
+            ):
+                self.output_prompt_probe_scores.append(req.prompt_probe_scores[0])
+                req.send_prompt_probe_rows_offset = 1
+            else:
+                self.output_prompt_probe_scores.append(None)
+            return
+        # a retracted request rebuilds prompt rows it already sent; an in-flight
+        # overlap decode can stream it while they are emptied, sending nothing.
+        prompt_end = req.prompt_probe_scores_len
+        prompt_start = req.send_prompt_probe_rows_offset
+        if req.is_retracted:
+            prompt_end = max(prompt_end, prompt_start)
+        if prompt_end < prompt_start:
+            raise RuntimeError(
+                f"req {req.rid}: {prompt_start} prompt probe rows were streamed "
+                f"but only {prompt_end} remain"
+            )
+        if prompt_end > prompt_start:
+            self.output_prompt_probe_scores.append(
+                slice_probe_chunks(
+                    req.prompt_probe_scores, prompt_start, prompt_end, n_cols
+                )
+            )
+        elif prompt_start == 0:
+            self.output_prompt_probe_scores.append(
+                np.empty((0, n_cols), dtype=np.float32)
+            )
+        else:
+            self.output_prompt_probe_scores.append(None)
+        req.send_prompt_probe_rows_offset = prompt_end
 
     def to_payload(
         self, *, dp_rank: int, is_idle_batch: bool
@@ -961,6 +1063,9 @@ class _GenerationStreamAccumulator:
             output_token_entropy_val=None,
             output_token_sampling_mask=self.output_token_sampling_mask,
             output_hidden_states=self.output_hidden_states,
+            output_probe_scores=self.output_probe_scores,
+            output_prompt_probe_scores=self.output_prompt_probe_scores,
+            output_probe_prompt_events=self.output_probe_prompt_events,
             routed_experts=self.routed_experts,
             indexer_topk=self.indexer_topk,
             # The Rust egress encodes the per-token lists itself.

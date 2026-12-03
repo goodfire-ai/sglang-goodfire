@@ -104,6 +104,16 @@ from sglang.srt.layers.offloader import (
     get_offloader,
     set_offloader,
 )
+from sglang.srt.layers.probe_aggregation.runtime import ProbeAggregationManager
+from sglang.srt.layers.probe_inference import (
+    PP_PROBE_INTERMEDIATES_KEY,
+    ProbePack,
+    ProbeSettings,
+    install_probe_inference,
+    load_probe_manifest_metadata,
+    mark_peer_probe_taps,
+)
+from sglang.srt.layers.probe_types import ProbeIdentity
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
@@ -224,9 +234,12 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_model,
+    get_observability,
     get_parallel,
     get_schedule,
     get_spec,
+    is_probe_fold_rank,
+    is_probe_stage_driver,
     max_speculative_num_draft_tokens,
     remote_instance_transfer_engine_enabled,
     set_global_dwdp_manager,
@@ -327,6 +340,13 @@ class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
     watermark: Optional[WatermarkEngine] = None
+    # Probe monitoring (--probe-manifest): the installed probe pack and GPU fold
+    # on the IO rank, plus CPU-only identity on every TP rank for radix cache
+    # namespacing.
+    probe_pack: Optional[ProbePack] = None
+    probe_identity: Optional[ProbeIdentity] = None
+    probe_state_width: int = 0
+    probe_aggregation_manager: Optional[ProbeAggregationManager] = None
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
@@ -1067,6 +1087,7 @@ class ModelRunner:
 
         # Init ngram embedding token table
         self.init_ngram_embedding_manager()
+        self.maybe_init_probe_aggregation_manager()
         self.maybe_init_watermark()
         self.init_sampling_pipeline()
 
@@ -1493,6 +1514,8 @@ class ModelRunner:
             pp_rank=get_parallel().pp_rank,
         )
 
+        self.maybe_init_probe_inference()
+
         if dumper.may_enable:
             dumper.apply_source_patches()
             dumper.register_non_intrusive_dumper(self.model)
@@ -1530,6 +1553,129 @@ class ModelRunner:
             is_ep_joiner=get_exec().moe.is_ep_joiner,
         )
         self.startup_weight_load = None
+
+    def maybe_init_probe_inference(self) -> None:
+        """Install the probe pack on this stage's locally owned taps on the
+        stage's attention-TP/CP driver, and read CPU-only manifest metadata on
+        non-driver TP ranks for radix cache namespacing."""
+        manifest_path = get_observability().probe_manifest
+        if not manifest_path or self.is_draft_worker:
+            return
+        parallel = get_parallel()
+        if is_probe_stage_driver():
+            self.probe_pack = install_probe_inference(
+                model=self.model,
+                settings=ProbeSettings.from_published_config(),
+                device=self.device,
+                pp_rank=parallel.pp_rank,
+                pp_size=parallel.pp_size,
+                pp_cpu_group=(
+                    None if parallel.pp_size == 1 else self.pp_group.cpu_group
+                ),
+            )
+            self.probe_identity = self.probe_pack.identity
+            self.probe_state_width = self.probe_pack.state_width
+        else:
+            meta = load_probe_manifest_metadata(manifest_path)
+            mark_peer_probe_taps(
+                self.model,
+                meta.hook_paths,
+                allow_missing=parallel.pp_size > 1,
+            )
+            self.probe_identity = meta.identity
+            self.probe_state_width = meta.state_width
+
+    def maybe_init_probe_aggregation_manager(self) -> None:
+        """Build the GPU probe fold, sparse checkpoint pool, and per-KV-slot
+        output score store on the folding rank (last PP stage, TP rank 0)."""
+        if self.probe_pack is None or not is_probe_fold_rank():
+            return
+        pool = self.req_to_token_pool
+        mamba_pool = None
+        mamba_ckpt_pool = None
+        get_mamba_indices = None
+        translate_mamba_slots = None
+        enable_mamba_extra_buffer = False
+        if (
+            pool.holds_state_slots
+            and getattr(self.token_to_kv_pool_allocator, "state", None) is not None
+        ):
+            mamba_state = self.token_to_kv_pool_allocator.state
+            mamba_pool = mamba_state.pool
+            mamba_ckpt_pool = mamba_state.ckpt_pool
+            state_ids = self.runner_ids.state_ids(pool.state_sub_pool)
+            translate_mamba_slots = state_ids.ids
+            get_mamba_indices = lambda req_idx: state_ids.ids(  # noqa: E731
+                pool.get_mamba_indices(req_idx)
+            )
+            enable_mamba_extra_buffer = get_exec().mamba.enable_mamba_extra_buffer
+        self.probe_aggregation_manager = ProbeAggregationManager(
+            probe_set=self.probe_pack.probe_set,
+            # PD decode inflates req_to_token past pool.size for pre-allocated
+            # in-transfer requests, so size to the table's real row count.
+            pool_size=int(pool.req_to_token.shape[0]),
+            kv_token_capacity=self.effective_max_total_num_tokens,
+            req_to_token=pool.req_to_token,
+            device=self.device,
+            page_size=self.page_size,
+            mamba_pool=mamba_pool,
+            mamba_ckpt_pool=mamba_ckpt_pool,
+            get_mamba_indices=get_mamba_indices,
+            translate_mamba_slots=translate_mamba_slots,
+            enable_mamba_extra_buffer=enable_mamba_extra_buffer,
+            use_cuda_graph=not get_exec().graph.disable_cuda_graph,
+        )
+        spec = get_spec()
+        verify_strides: list[int] = []
+        if spec.speculative_algorithm is not None:
+            base_draft = max_speculative_num_draft_tokens()
+            if base_draft:
+                verify_strides.append(int(base_draft))
+            if spec.speculative_adaptive:
+                verify_strides.extend(
+                    int(steps) + 1
+                    for steps in resolve_candidate_steps_from_config(
+                        spec.speculative_adaptive_config
+                    )
+                )
+        self.probe_aggregation_manager.warm_up(
+            chunked_prefill_size=get_schedule().chunked_prefill_size,
+            max_prefill_tokens=get_schedule().max_prefill_tokens,
+            max_decode_batch=self.max_running_requests,
+            verify=spec.speculative_algorithm is not None,
+            verify_strides=verify_strides,
+        )
+
+    def _attach_probe_scores(
+        self,
+        logits_output: Union[LogitsProcessorOutput, PPProxyTensors],
+        forward_batch: ForwardBatch,
+        relayed_probe_intermediates: Optional[torch.Tensor] = None,
+    ) -> None:
+        # the taps wrote every forwarded row, a graph replay's too; DP padding stays
+        num_tokens = forward_batch.input_ids.shape[0]
+        if num_tokens <= 0:
+            return
+        if isinstance(logits_output, PPProxyTensors):
+            relayed_out = self.probe_pack.relay(
+                num_tokens, relayed=relayed_probe_intermediates
+            )
+            if relayed_out is not None:
+                logits_output[PP_PROBE_INTERMEDIATES_KEY] = relayed_out
+        else:
+            logits_output.probe_scores = self.probe_pack.assemble(
+                num_tokens, relayed=relayed_probe_intermediates
+            )
+
+    def maybe_process_probe_aggregation(
+        self,
+        *,
+        logits_output: LogitsProcessorOutput,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """Fold an extend or decode forward's probe scores on the folding rank."""
+        if self.probe_aggregation_manager is not None:
+            self.probe_aggregation_manager.process(logits_output, forward_batch)
 
     def maybe_precompile_model_kernels_after_loading(self) -> None:
         maybe_precompile_model_kernels_after_loading(self.model, self.device)
@@ -1907,6 +2053,13 @@ class ModelRunner:
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
+        # Popped before _forward_raw so CUDA graphs only see their static proxy keys.
+        relayed_probe_intermediates = (
+            None
+            if pp_proxy_tensors is None
+            else pp_proxy_tensors.tensors.pop(PP_PROBE_INTERMEDIATES_KEY, None)
+        )
+
         self.forward_pass_id += 1
 
         # On the forward stream, outside every CUDA graph: orders a reused row's
@@ -1960,6 +2113,12 @@ class ModelRunner:
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
+                )
+            if self.probe_pack is not None:
+                self._attach_probe_scores(
+                    output.logits_output,
+                    forward_batch,
+                    relayed_probe_intermediates=relayed_probe_intermediates,
                 )
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):

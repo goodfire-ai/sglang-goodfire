@@ -136,6 +136,8 @@ class PrefillServerInfo:
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
     kv_layout: Optional[str] = None
+    # Probe checkpoint hash on prefill ("" when probes disabled).
+    probe_pack_hash: str = ""
     # The (state type, sub-pool, window tail) entries every prefill rank registers;
     # None when pipeline stages register different ones or ranks do not report them.
     state_wire: Optional[List[List[Optional[str]]]] = None
@@ -168,6 +170,9 @@ class PrefillServerInfo:
         self.page_size = int(self.page_size) if self.page_size is not None else None
         self.kv_cache_dtype = (
             str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
+        )
+        self.probe_pack_hash = (
+            "" if self.probe_pack_hash is None else str(self.probe_pack_hash)
         )
         self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
         self.enable_dsa_cache_layer_split = bool(self.enable_dsa_cache_layer_split)
@@ -331,6 +336,7 @@ class CommonKVManager(BaseKVManager):
     kv_layout: Optional[str] = None
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
+    probe_pack_hash: str = ""
 
     # Logical-page KV sharding (PD prefill only): this rank's slot in the
     # shard group. Each rank owns a subset of logical KV pages.
@@ -357,9 +363,14 @@ class CommonKVManager(BaseKVManager):
         self.customized_info_enabled = (
             envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.get() > 0
         )
-        self.exchange_aux_item_lens = self.customized_info_enabled or (
-            get_disagg().disaggregation_max_top_logprobs_num
-            != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+        self.probe_pack_hash = getattr(args, "probe_pack_hash", "") or ""
+        self.exchange_aux_item_lens = (
+            self.customized_info_enabled
+            or bool(self.probe_pack_hash)
+            or (
+                get_disagg().disaggregation_max_top_logprobs_num
+                != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+            )
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.kv_layout = args.kv_layout
@@ -1548,6 +1559,16 @@ class CommonKVManager(BaseKVManager):
                 f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
             )
 
+        local_probe_hash = self.probe_pack_hash or ""
+        remote_probe_hash = info.probe_pack_hash or ""
+        if remote_probe_hash != local_probe_hash:
+            raise RuntimeError(
+                f"Probe pack hash mismatch: prefill server has "
+                f"probe_pack_hash={remote_probe_hash!r}, but decode server has "
+                f"probe_pack_hash={local_probe_hash!r}. Both servers must load "
+                "the same --probe-manifest (or both run without probes)."
+            )
+
         self._check_prefill_state_entries(info)
 
         local_layout = self.dsv41_spec_layout
@@ -1802,6 +1823,7 @@ class CommonKVManager(BaseKVManager):
             "kv_layout": self.kv_layout,
             "dsv41_spec_layout": self.dsv41_spec_layout,
             "spec_kv_layout": self.spec_kv_layout or None,
+            "probe_pack_hash": self.probe_pack_hash,
             "load_balance_method": get_parallel().load_balance_method,
             "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
@@ -3261,6 +3283,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
+        self.probe_pack_hash: str = ""
         self.state_wire_by_stage: Dict[int, Optional[list]] = {}
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
@@ -3357,7 +3380,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
+        probe_pack_hash = data.get("probe_pack_hash") or ""
 
+        if self._registered_count and self.probe_pack_hash != probe_pack_hash:
+            return web.Response(
+                text="Probe pack hash differs across prefill ranks", status=400
+            )
         if self._registered_count and self.dsv41_spec_layout != dsv41_spec_layout:
             return web.Response(
                 text="DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
@@ -3376,6 +3404,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             return web.Response(
                 text="Inconsistent prefill allocation policies", status=400
             )
+        self.probe_pack_hash = probe_pack_hash
         self.dsv41_spec_layout = dsv41_spec_layout
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
@@ -3495,6 +3524,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
+                probe_pack_hash=self.probe_pack_hash,
                 state_wire=self._state_wire(),
                 state_wires=self._state_wires(),
                 follow_bootstrap_room=(
@@ -3515,6 +3545,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("spec_kv_layout")
             if info.kv_layout is None:
                 payload.pop("kv_layout")
+            if not info.probe_pack_hash:
+                payload.pop("probe_pack_hash")
             # No state entries are stated as none, as a server that predates
             # them answers, so an older decode reads a dense prefill's answer.
             if not info.state_wire:

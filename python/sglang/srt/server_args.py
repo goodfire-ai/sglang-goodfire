@@ -512,9 +512,11 @@ class ServerArgs:
         )
 
     def check_server_args(self):
+        from sglang.srt.arg_groups.probe_hook import check_probe_server_args
         from sglang.srt.arg_groups.validation_hook import check_server_args
 
         check_server_args(self)
+        check_probe_server_args(self)
 
 
 # Collect input fields only; field_order.py preserves positional argument order.

@@ -88,6 +88,7 @@ def test_tp_worker_attaches_observer_output_to_the_result(has_observer, can_run_
         forward_observer=observer if has_observer else None,
         sample=Mock(return_value=torch.tensor([3])),
         _elastic_cuda_graph_enabled=Mock(return_value=False),
+        maybe_process_probe_aggregation=Mock(),
     )
     batch = SimpleNamespace(hicache_consumer_index=0)
     forward_batch = SimpleNamespace(
@@ -163,6 +164,7 @@ def test_scheduler_copies_forward_output_for_non_overlap_results(has_forward_out
         result.copy_to_cpu.assert_called_once_with(
             return_logprob=False,
             return_hidden_states=False,
+            copy_probe_scores=False,
         )
     else:
         assert result.copy_done is None

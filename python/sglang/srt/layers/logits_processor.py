@@ -86,6 +86,7 @@ from sglang.srt.utils.device import (
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
+    from sglang.srt.layers.probe_aggregation.runtime import ProbePrefixScores
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +238,22 @@ class LogitsProcessorOutput:
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
+    # Raw probe scores of every forwarded row, [#token, P] fp32; a view of the
+    # taps' graph-stable buffers, so only valid until the next forward.
+    probe_scores: Optional[torch.Tensor] = None
+    # Folded per-token probe values, [#token, P]: from ProbeAggregationManager
+    # after an extend or decode, from the speculative worker after a verify.
+    probe_aggregated: Optional[torch.Tensor] = None
+    # Scalar prompt scores gathered from ProbeOutputScores for reused KV
+    # prefixes before this extend's own rows; None when no request gathered any.
+    probe_prefix_scores: Optional["ProbePrefixScores"] = None
+    # When any extend request reduces prompt rows on-device: per-request packed
+    # row count in probe_aggregated and logical prompt rows collapsed into row 0.
+    probe_extend_row_lens: Optional[List[int]] = None
+    probe_extend_reduced_prompt_counts: Optional[List[int]] = None
+    # Post-prefill fold states [K, state_width] relayed from the last PP stage
+    # to earlier PP stages during PD prefill.
+    probe_final_states: Optional[torch.Tensor] = None
     # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
