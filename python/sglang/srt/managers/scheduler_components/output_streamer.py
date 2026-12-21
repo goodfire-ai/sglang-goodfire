@@ -39,6 +39,7 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.probe_rows import (
     slice_probe_chunks,
+    take_open_row,
     take_probe_chunks_cursor,
 )
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -69,6 +70,17 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_FORCE_STREAM_INTERVAL = envs.SGLANG_FORCE_STREAM_INTERVAL.get()
 
+
+
+def _drop_probe_rows_past(req: Req, keep: int, n_cols: int) -> None:
+    """Keep the first ``keep`` output rows: a verify run accepted past the length
+    budget filed rows of tokens the request drops, and the terminal token's row is
+    the open span read before it. The streaming cursor restarts on the one chunk."""
+    rows = slice_probe_chunks(req.probe_scores, 0, keep, n_cols)
+    req.probe_scores = [rows] if keep else []
+    req.probe_scores_len = keep
+    req._send_probe_chunk_idx = 0
+    req._send_probe_chunk_off = req.send_probe_rows_offset
 
 class OutputSink(Enum):
     DETOKENIZER = auto()  # Python detokenizer: header once, then deltas
@@ -920,12 +932,27 @@ class _GenerationStreamAccumulator:
             req.sent_probe_prompt_events = True
         elif self.output_probe_prompt_events is not None:
             self.output_probe_prompt_events.append(None)
-        # probe_scores[k] describes output token k; a finished request sends no row
-        # for its terminal token, nor for tokens a spec verify trimmed after it.
+        # No forward folds a finished request's last token, so its row is the score of
+        # the span left open, if any.
         n_cols = len(req.probe_identity.names)
         end = req.probe_scores_len
         if req.finished():
-            end = min(end, max(len(req.output_ids_through_stop) - 1, 0))
+            n_out = len(req.output_ids_through_stop)
+            keep = max(n_out - 1, 0)
+            if (
+                not req.probe_open_row_sent
+                and req.probe_scores_len >= keep
+                and req.send_probe_rows_offset <= keep
+            ):
+                open_row = take_open_row(req, n_out)
+                if open_row is not None:
+                    if req.probe_scores_len > keep:
+                        _drop_probe_rows_past(req, keep, n_cols)
+                    req.probe_scores.append(open_row)
+                    req.probe_scores_len += 1
+                    req.probe_open_row_sent = True
+            last = n_out if req.probe_open_row_sent else n_out - 1
+            end = min(req.probe_scores_len, max(last, 0))
         start = req.send_probe_rows_offset
         if end < start:
             raise RuntimeError(

@@ -337,6 +337,97 @@ class TestProbeAggregationManager(CustomTestCase):
         _assert_folded(self, hit_chunks, _run_output(manager, hit_chunks))
         _assert_folded(self, [_Chunk(c, slot=3, prefix=15, length=1)], _run_output(manager, [_Chunk(c, slot=3, prefix=15, length=1)]))
 
+    def test_open_span_rows_after_extend_and_decode(self):
+        """Span patterns: each extend and decode reports the score of the span
+        each request has open, the same as one fold over its tokens; decode carries it
+        through the CUDA graph."""
+        import goodfire_inference
+
+        patterns = {"opening": [20, 21], "closing": [22, 21]}
+        specs = (
+            {"kind": "meanmax", "window_size": 1, "span_patterns": patterns},
+            {"kind": "meanmax", "window_size": 4, "span_patterns": patterns},
+        )
+        manager = _new_manager(specs)
+        tokens = [3, 5, 20, 21] + _tokens(12)  # the span never closes
+        seq = _Sequence(specs, tokens)
+        probe_set = _probe_set(specs)
+
+        def want_open(through: int) -> torch.Tensor:
+            ids = torch.tensor(tokens[:through], device="cuda")
+            cu = torch.tensor([0, through], dtype=torch.int32, device="cuda")
+            _, state, _ = goodfire_inference.probe_fold_prefill(
+                probe_set, seq.scores[:through].contiguous(), ids, cu
+            )
+            return goodfire_inference.probe_score_open_spans(probe_set, state)
+
+        steps = [_Chunk(seq, slot=1, prefix=0, length=10)]
+        steps += [_Chunk(seq, slot=1, prefix=p, length=1) for p in range(10, 16)]
+        for chunk in steps:
+            out = _run_output(manager, [chunk])
+            rows = seq.expected[chunk.prefix : chunk.prefix + chunk.length]
+            torch.testing.assert_close(
+                out.probe_aggregated.cpu().double(), rows, rtol=2e-4, atol=2e-5, equal_nan=True
+            )
+            torch.testing.assert_close(
+                out.probe_open_rows, want_open(chunk.prefix + chunk.length), rtol=2e-4, atol=2e-5
+            )
+            self.assertTrue(bool(out.probe_open_rows.isfinite().all()))
+
+    def test_verify_reads_the_open_span_at_the_length_budget(self):
+        """A verify run accepted past a request's length budget (fold_caps) reads the
+        open span where the budget ends; the fold itself still advances by the
+        committed rows. Eager and CUDA-graph verifies agree."""
+        import goodfire_inference
+
+        patterns = {"opening": [20, 21], "closing": [22, 21]}
+        specs = (
+            {"kind": "meanmax", "window_size": 1, "span_patterns": patterns},
+            {"kind": "meanmax", "window_size": 4, "span_patterns": patterns},
+        )
+        probe_set = _probe_set(specs)
+        tokens = [3, 5, 20, 21] + _tokens(20)  # the span never closes
+        for graphs in (False, True):
+            manager = _new_manager(specs, use_cuda_graph=graphs)
+            seq = _Sequence(specs, tokens)
+
+            def want_open(through: int) -> torch.Tensor:
+                ids = torch.tensor(tokens[:through], device="cuda")
+                cu = torch.tensor([0, through], dtype=torch.int32, device="cuda")
+                _, state, _ = goodfire_inference.probe_fold_prefill(
+                    probe_set, seq.scores[:through].contiguous(), ids, cu
+                )
+                return goodfire_inference.probe_score_open_spans(probe_set, state)
+
+            _run_output(manager, [_Chunk(seq, slot=1, prefix=0, length=10)])
+            stride, prefix = 4, 10
+            for cap, commit, want_at in ((12, 4, 12), (None, 4, 18), (30, 3, 21)):
+                table = _req_to_token_table()
+                out = LogitsProcessorOutput(
+                    next_token_logits=None,
+                    probe_scores=seq.scores[prefix : prefix + stride].contiguous(),
+                )
+                manager.process_chain_verify(
+                    out,
+                    req_pool_indices=torch.tensor([1], device="cuda"),
+                    prefix_lens=torch.tensor([prefix], device="cuda"),
+                    verify_tokens=torch.tensor([tokens[prefix : prefix + stride]], device="cuda"),
+                    verify_slots=table[1, prefix : prefix + stride].unsqueeze(0).to(torch.int64).clone(),
+                    commit_lens=torch.tensor([commit], device="cuda", dtype=torch.int32),
+                    dp_attention=False,
+                    fold_caps=None if cap is None else [cap],
+                )
+                with self.subTest(graphs=graphs, cap=cap):
+                    torch.testing.assert_close(
+                        out.probe_aggregated[:commit].cpu().double(),
+                        seq.expected[prefix : prefix + commit],
+                        rtol=2e-4, atol=2e-5, equal_nan=True,
+                    )
+                    torch.testing.assert_close(
+                        out.probe_open_rows, want_open(want_at), rtol=2e-4, atol=2e-5
+                    )
+                prefix += commit
+
     _VERIFY_SETUP = """
         req_to_token = torch.arange(4, 4 + 4 * 16, dtype=torch.int32, device="cuda").view(4, 16)
         manager = new_manager(req_to_token, page_size=4)

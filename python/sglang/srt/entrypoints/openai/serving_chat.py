@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import logging
 import time
@@ -403,6 +404,19 @@ def _client_meta_info(meta_info: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in meta_info.items() if k not in _PROBE_META_KEYS}
 
 
+
+def _encode_as_text(tokenizer: Any, text: str) -> list[int]:
+    """``text`` encoded as plain text: no added token in it becomes a token, as
+    ``apply_chat_template(sanitize_control_tokens=True)`` encodes caller text. Kimi's
+    tiktoken tokenizer takes ``allow_special_tokens``; ``split_special_tokens``
+    alone would still match added tokens that are not special (GLM's ``<think>``)."""
+    if "allow_special_tokens" in inspect.signature(tokenizer.encode).parameters:
+        return tokenizer.encode(text, allow_special_tokens=False)
+    encode = getattr(tokenizer, "_encode_without_added_tokens", None)
+    if encode is not None:
+        return list(encode(text))
+    return tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
+
 class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
@@ -435,6 +449,9 @@ class OpenAIServingChat(OpenAIServingBase):
             self.mmp_config = mmp
             self.mmp_monitors = mmp.monitors
             self.mmp_probes = mmp.probes
+        # With probes loaded the prompt must be the rendered messages, with the
+        # control strings callers type kept as text, so monitors read what ran.
+        self._probes_loaded = bool(get_observability().probe_manifest)
         self.probe_names = getattr(self.tokenizer_manager, "probe_names", None)
         if self.probe_names is None and get_observability().probe_manifest:
             from sglang.srt.layers.probe_inference import load_probe_manifest_metadata
@@ -617,11 +634,26 @@ class OpenAIServingChat(OpenAIServingBase):
                 skip_special_tokens=False,
                 spaces_between_special_tokens=False,
             )
-            assistant_prefix = detector.answer_opener(prompt) + assistant_prefix
+            opener = detector.answer_opener(prompt)
+            if self._probes_loaded:
+                # the template's opener keeps its control tokens; the caller's text does not
+                prompt_ids = prompt_ids + self._encode_template_text(opener)
+            else:
+                assistant_prefix = opener + assistant_prefix
+        if self._probes_loaded:
+            return prompt_ids + _encode_as_text(
+                self.tokenizer_manager.tokenizer, assistant_prefix
+            )
         encoded = self.tokenizer_manager.tokenizer.encode(assistant_prefix)
         if encoded and encoded[0] == self.tokenizer_manager.tokenizer.bos_token_id:
             encoded = encoded[1:]
         return prompt_ids + encoded
+
+    def _encode_template_text(self, text: str) -> list[int]:
+        encoded = self.tokenizer_manager.tokenizer.encode(text)
+        if encoded and encoded[0] == self.tokenizer_manager.tokenizer.bos_token_id:
+            encoded = encoded[1:]
+        return encoded
 
     def _resolve_inline_system_support(self) -> bool:
         if self.chat_encoding_spec is not None:
@@ -2353,7 +2385,19 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids, decoded_prompt = cached
                 return list(prompt_ids), decoded_prompt
 
-        if self._prompt_text_round_trip_is_lossy:
+        if self._probes_loaded:
+            # Render and encode in one call, so control strings in the messages, tools
+            # and template variables encode as text (transformers >= 5.27).
+            prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=add_generation_prompt,
+                tools=tools,
+                return_dict=False,
+                sanitize_control_tokens=True,
+                **template_kwargs,
+            )
+        elif self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
             prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
                 messages,

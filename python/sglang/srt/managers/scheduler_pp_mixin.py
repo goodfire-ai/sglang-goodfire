@@ -19,6 +19,7 @@ from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.probe_inference import (
     PP_PROBE_AGGREGATED_KEY,
+    PP_PROBE_OPEN_ROWS_KEY,
     PP_PROBE_EXTEND_REDUCED_COUNTS_KEY,
     PP_PROBE_EXTEND_ROW_LENS_KEY,
     PP_PROBE_FINAL_STATE_KEY,
@@ -1099,6 +1100,10 @@ class SchedulerPPMixin:
             tensor_dict[PP_PROBE_AGGREGATED_KEY] = (
                 result.logits_output.probe_aggregated.contiguous()
             )
+            if result.logits_output.probe_open_rows is not None:
+                tensor_dict[PP_PROBE_OPEN_ROWS_KEY] = (
+                    result.logits_output.probe_open_rows.contiguous()
+                )
             if result.logits_output.probe_extend_row_lens is not None:
                 tensor_dict[PP_PROBE_EXTEND_ROW_LENS_KEY] = (
                     result.logits_output.probe_extend_row_lens
@@ -1325,6 +1330,7 @@ class SchedulerPPMixin:
             else pp_outputs.tensors.pop
         )
         probe_aggregated = read_probe_scores(PP_PROBE_AGGREGATED_KEY, None)
+        probe_open_rows = read_probe_scores(PP_PROBE_OPEN_ROWS_KEY, None)
         probe_extend_row_lens = read_probe_scores(PP_PROBE_EXTEND_ROW_LENS_KEY, None)
         probe_extend_reduced_counts = read_probe_scores(
             PP_PROBE_EXTEND_REDUCED_COUNTS_KEY, None
@@ -1352,6 +1358,8 @@ class SchedulerPPMixin:
                 logits_output = LogitsProcessorOutput(next_token_logits=None)
             if probe_aggregated is not None:
                 logits_output.probe_aggregated = async_d2h(probe_aggregated)
+                if probe_open_rows is not None:
+                    logits_output.probe_open_rows = async_d2h(probe_open_rows)
                 logits_output.probe_extend_row_lens = probe_extend_row_lens
                 logits_output.probe_extend_reduced_prompt_counts = (
                     probe_extend_reduced_counts

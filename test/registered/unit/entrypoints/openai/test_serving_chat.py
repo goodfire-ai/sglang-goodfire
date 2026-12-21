@@ -2006,6 +2006,19 @@ class ServingChatTestCase(CustomTestCase):
         ):
             self.chat._convert_to_internal_request(req, self.fastapi_request)
 
+    def test_probes_loaded_render_with_sanitized_control_tokens(self):
+        """With probes loaded, the Jinja path renders and encodes in one call with
+        transformers' sanitize_control_tokens."""
+        self.chat._probes_loaded = True
+        self.template_manager.chat_template_name = None  # the Jinja path
+        self.tm.tokenizer.apply_chat_template.return_value = [7, 8, 9]
+        req = ChatCompletionRequest(model="x", messages=[{"role": "user", "content": "Hi?"}])
+        adapted, _ = self.chat._convert_to_internal_request(req, self.fastapi_request)
+        self.assertEqual(adapted.input_ids, [7, 8, 9])
+        kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
+        self.assertTrue(kwargs["sanitize_control_tokens"])
+        self.assertTrue(kwargs["tokenize"])
+
     def test_convert_to_internal_request_input_ids_bypasses_template(self):
         self.tm.tokenizer = None
         req = ChatCompletionRequest(

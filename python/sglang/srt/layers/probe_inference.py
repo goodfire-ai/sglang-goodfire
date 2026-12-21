@@ -29,6 +29,7 @@ PP_PROBE_PREFIX_REDUCED_COUNTS_KEY = (
     f"{PP_RANK_LOCAL_KEY_PREFIX}probe_prefix_reduced_counts"
 )
 PP_PROBE_FINAL_STATE_KEY = f"{PP_RANK_LOCAL_KEY_PREFIX}probe_final_state"
+PP_PROBE_OPEN_ROWS_KEY = f"{PP_RANK_LOCAL_KEY_PREFIX}probe_open_rows"
 
 _TAP_HOOK_RE = re.compile(r"^(?:\w+\.)*(layers\.\d+(?:(?:\.\w+)*@\w+)?)$")
 _STREAM_HOOK_RE = re.compile(

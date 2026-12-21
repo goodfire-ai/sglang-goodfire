@@ -25,7 +25,11 @@ from sglang.srt.layers.probe_aggregation.runtime import (
     _masked_amax_rows,
 )
 from sglang.srt.layers.probe_types import ProbeIdentity
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.req_types import (
+    FINISH_LENGTH,
+    FINISH_MATCHED_STR,
+    FINISH_MATCHED_TOKEN,
+)
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
@@ -406,6 +410,97 @@ class TestProbeHostCopyAndStreamer(CustomTestCase):
         over.finished_reason, over.finished_len = FINISH_LENGTH(1), 1
         with self.assertRaisesRegex(RuntimeError, "were streamed"):
             _make_acc()._append_probe_rows(over)
+
+    def test_a_finished_request_scores_its_open_span_on_its_terminal_token(self):
+        """Span probes: no forward folds the terminal token, so its row is
+        the score of the span the request left open, from the last fold step."""
+        req = _make_req(return_prompt_probe_scores=False)
+        req.output_ids = array("q", [7, 8])
+        step = _step(_rows(10), extend_row_lens=None)
+        step = ProbeHostStep(
+            aggregated=step.aggregated, prefix_scores=None, open_rows=_np_rows(42)
+        )
+        _prefill(req, step, nrows=1, pos=3)  # the first output token's row
+        self.assertEqual(req.probe_open_row[0], 4)
+        req.finished_reason = FINISH_LENGTH(2)
+        acc = _make_acc()
+        acc._append_probe_rows(req)
+        self.assertEqual(_mat(acc.output_probe_scores[0]), _named(10, 42))
+        again = _make_acc()
+        again._append_probe_rows(req)  # a later output of the finished request
+        self.assertEqual(again.output_probe_scores, [None])
+
+        # no span open (NaN), or the held row is not the terminal token's: none
+        for open_rows, outputs in ((_np_rows(float("nan")), 2), (_np_rows(42), 3)):
+            with self.subTest(outputs=outputs):
+                other = _make_req(return_prompt_probe_scores=False)
+                other.output_ids = array("q", [7, 8, 9][:outputs])
+                _decode(other, ProbeHostStep(aggregated=_np_rows(10), prefix_scores=None, open_rows=open_rows))
+                other.finished_reason = FINISH_LENGTH(outputs)
+                acc = _make_acc()
+                acc._append_probe_rows(other)
+                self.assertEqual(_mat(acc.output_probe_scores[0]), _named(10))
+
+    def _spec_run(self, accepts, *, stream_after=None):
+        """Prefill's first token, then speculative verify runs that accept ``accepts``
+        tokens each, against ``max_new_tokens=16``. Folded row k is ``k``; the fold
+        reads the open span at the length budget (42)."""
+        req = _make_req(return_prompt_probe_scores=False)
+        req.stream = stream_after is not None
+        req.output_ids = array("q", [7])
+        rows_sent = []
+        for step_index, k in enumerate(accepts):
+            first = req.probe_scores_len
+            req.output_ids.extend([8] * k)
+            req.update_finish_state(k)
+            aggregated = np.stack([np.arange(first, first + k, dtype=np.float32)] * 2, axis=1)
+            step = ProbeHostStep(aggregated=aggregated, prefix_scores=None, open_rows=_np_rows(42))
+            _decode(req, step, accept_len=k, stride=k)
+            if req.finished() or (stream_after is not None and step_index == stream_after):
+                acc = _make_acc()
+                acc._append_probe_rows(req)
+                if acc.output_probe_scores[0] is not None:
+                    rows_sent.append(acc.output_probe_scores[0][:, 0])
+            if req.finished():
+                break
+        return req, np.concatenate(rows_sent)
+
+    def test_a_verify_run_past_max_new_tokens_still_scores_the_open_span(self):
+        """Speculative decoding accepts whole runs, so the last one can cross
+        max_new_tokens: the request keeps 16 tokens but folded rows of more. The
+        terminal token's row is the open span read at the budget; rows of dropped
+        tokens are never sent."""
+        for accepts in ([3] * 5, [4] * 4, [5, 5, 6], [2, 7, 7], [16], [20]):
+            with self.subTest(accepts=accepts):
+                req, sent = self._spec_run(accepts)
+                self.assertEqual(len(req.output_ids_through_stop), 16)
+                np.testing.assert_array_equal(sent, [*range(15), 42])
+        # a stream that already sent rows before the crossing run
+        req, sent = self._spec_run([4, 4, 4, 4], stream_after=1)
+        np.testing.assert_array_equal(sent, [*range(15), 42])
+
+    def test_a_stop_string_inside_a_verify_run_still_scores_the_cut_reply(self):
+        """A stop string inside an accepted run trims tokens the fold already read: the
+        terminal row is the open span read after the run or, per column, the score of a
+        span the trimmed tokens closed. A stop token there sends no terminal row."""
+        nan = float("nan")
+        cases = (
+            (FINISH_MATCHED_STR(matched="x"), [0, 1, 2, 3, 4], 42, [0, 1, 42]),
+            (FINISH_MATCHED_STR(matched="x"), [0, 1, nan, 33, nan], nan, [0, 1, 33]),
+            (FINISH_MATCHED_TOKEN(matched=9), [0, 1, 2, 3, 4], 42, [0, 1]),
+        )
+        for reason, folded, open_value, want in cases:
+            with self.subTest(reason=type(reason).__name__, open_value=open_value):
+                req = _make_req(return_prompt_probe_scores=False)
+                req.output_ids = array("q", [7, 8, 8, 8, 8, 8])
+                step = ProbeHostStep(
+                    aggregated=_np_rows(*folded), prefix_scores=None, open_rows=_np_rows(open_value)
+                )
+                _decode(req, step, accept_len=5, stride=5)
+                req.finished_reason, req.finished_len = reason, 3
+                acc = _make_acc()
+                acc._append_probe_rows(req)
+                self.assertEqual(_mat(acc.output_probe_scores[0]), _named(*want))
 
     def test_tokenizer_accumulates_probe_rows(self):
         from sglang.srt.managers.io_struct import BatchStrOutput
