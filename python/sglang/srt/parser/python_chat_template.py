@@ -200,6 +200,8 @@ def install_python_chat_template(tokenizer: Any, template: PythonChatTemplate) -
             chat_template is not None
             or continue_final_message
             or return_assistant_tokens_mask
+            # transformers sanitizes control tokens in its Jinja path only
+            or kwargs.get("sanitize_control_tokens")
         ):
             return jinja_apply_chat_template(
                 conversation,

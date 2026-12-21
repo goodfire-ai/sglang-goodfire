@@ -277,6 +277,10 @@ class GenerationBatchResult:
             prefix_scores = self.logits_output.probe_prefix_scores
             if aggregated is not None:
                 self.logits_output.probe_aggregated = _async_d2h(aggregated)
+            if self.logits_output.probe_open_rows is not None:
+                self.logits_output.probe_open_rows = _async_d2h(
+                    self.logits_output.probe_open_rows
+                )
             if prefix_scores is not None:
                 self.logits_output.probe_prefix_scores = msgspec.structs.replace(
                     prefix_scores, aggregated=_async_d2h(prefix_scores.aggregated)

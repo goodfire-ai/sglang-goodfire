@@ -3726,6 +3726,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             commit_lens=commit_lens,
             mamba_track_indices=mamba_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
+            reqs=batch.reqs,
         )
 
         if new_seq_lens is None:

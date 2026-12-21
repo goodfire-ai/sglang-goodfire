@@ -43,6 +43,12 @@ Runtime behavior and limits:
 - **Speculative decoding:** `--speculative-algorithm DSPARK` and `--speculative-algorithm DFLASH` are supported. Other speculative algorithms fail at startup.
 - **Unsupported runtimes:** Decode context parallelism (`--dcp-size > 1`), two-batch overlap (`--enable-two-batch-overlap`), HiSparse (`--enable-hisparse`), unified memory (`--enable-unified-memory`), unified cache external linker (`--enable-unified-cache-external-linker`), `SGLANG_RUST_SERVER`, and streaming sessions are not supported and fail at startup with an error naming the flag.
 
+## Serving monitored traffic
+
+With `--probe-manifest`, the server logs this warning at startup: monitors are loaded, but this server applies no monitor rules and blocks nothing. Serve it behind a gateway that uses goodfire-monitor with monitor rules, and keep the engine port private.
+
+With probes loaded, control strings a caller types in a chat completion (for example `<|im_end|>`) are encoded as text, both in messages and in the `continue_final_message` prefix. Only the chat template writes control tokens (transformers `apply_chat_template(sanitize_control_tokens=True)`).
+
 ## Model tap sites
 
 A probe reads a tap that the model places, written `<module>@<port>` (or `<module>` for a layer output):
@@ -91,4 +97,4 @@ probe = "harm"
 
 A chat completion is monitored when the request sends `requested_monitors` (monitors to run in addition to always-on monitors; an empty list counts) or when the server has a monitor with `return_when = "always"`. Unknown monitor names fail with HTTP 400. Monitored requests cannot set `return_hidden_states`. Setting `return_probe_scores: true` also returns the prompt's scores.
 
-Each chunk with a choice in a monitored stream carries `choices[0].delta.monitoring` (`probes`, `prompt_token_count`, `events`, `scores`), and non-streaming responses carry one `choices[0].message.monitoring`. Positions count prompt tokens from 0, then output tokens. A token gets its score in the next forward pass, so the score arrives on a later chunk than its text, and the final output token has no score. Each chunk carries only new scores; a chunk with no new scores, including the finish chunk, has `"monitoring": {}`.
+Each chunk with a choice in a monitored stream carries `choices[0].delta.monitoring` (`probes`, `prompt_token_count`, `events`, `scores`), and non-streaming responses carry one `choices[0].message.monitoring`. Positions count prompt tokens from 0, then output tokens. A token gets its score in the next forward pass, so the score arrives on a later chunk than its text. No forward pass scores the final output token: when the request ends inside a span (cut at `max_tokens` or by a stop string), its score is that of the open span; otherwise it has none. Each chunk carries only new scores; a chunk with no new scores, including the finish chunk, has `"monitoring": {}`.

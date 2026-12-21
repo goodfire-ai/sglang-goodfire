@@ -11,6 +11,8 @@ import msgspec
 import numpy as np
 import torch
 
+from sglang.srt.managers.req_types import FINISH_MATCHED_STR, FINISHED_MATCHED_REGEX
+
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import Req
@@ -41,6 +43,9 @@ class ProbeHostStep(msgspec.Struct, frozen=True, kw_only=True):
     # extend request reduced prompt rows on-device.
     extend_row_lens: Optional[list[int]] = None
     extend_reduced_prompt_counts: Optional[list[int]] = None
+    # [B, P] score of the span each request has open after the batch; None when
+    # no probe can leave one open.
+    open_rows: Optional[np.ndarray] = None
 
 
 def _to_host_f32(tensor: torch.Tensor) -> np.ndarray:
@@ -92,7 +97,19 @@ def probe_host_step(*, logits_output: LogitsProcessorOutput) -> ProbeHostStep:
         ),
         extend_row_lens=logits_output.probe_extend_row_lens,
         extend_reduced_prompt_counts=logits_output.probe_extend_reduced_prompt_counts,
+        open_rows=(
+            None
+            if getattr(logits_output, "probe_open_rows", None) is None
+            else _to_host_f32(logits_output.probe_open_rows)
+        ),
     )
+
+
+def _hold_open_row(req: Req, step: ProbeHostStep, index: int, pos: int) -> None:
+    """Keep the open-span score after position ``pos - 1``: the row of position
+    ``pos`` if the request ends there (no forward folds a request's last token)."""
+    if step.open_rows is not None:
+        req.probe_open_row = (pos, step.open_rows[index : index + 1].copy())
 
 
 def consume_prefill_probe_rows(
@@ -133,6 +150,9 @@ def consume_prefill_probe_rows(
         pos=pos,
         reduced_prompt_count=e_reduced,
     )
+    # a reduced chunk's row 0 stands for e_reduced prompt positions
+    logical = nrows if not e_reduced else e_reduced + nrows - 1
+    _hold_open_row(req, step, index, pos + logical)
 
 
 def consume_decode_probe_rows(
@@ -145,7 +165,46 @@ def consume_decode_probe_rows(
     start = index * stride
     req.probe_scores.append(step.aggregated[start : start + accept_len].copy())
     req.probe_scores_len += accept_len
+    # a verify run accepted past the length budget folds rows of tokens the request
+    # drops; the fold read the open span at the budget (probe_fold_caps)
+    held = req.probe_scores_len
+    max_new = req.sampling_params.max_new_tokens
+    if max_new is not None:
+        held = min(held, max(max_new - 1, 0))
+    _hold_open_row(req, step, index, len(req.origin_input_ids) + held)
 
+
+def take_open_row(req: Req, num_output_tokens: int) -> Optional[np.ndarray]:
+    """The row of a finished request's last token: the score of the span it left
+    open, when the held open span was read before that token and one is open."""
+    held = getattr(req, "probe_open_row", None)
+    req.probe_open_row = None
+    if held is None or num_output_tokens <= 0:
+        return None
+    pos, row = held
+    last = len(req.origin_input_ids) + num_output_tokens - 1
+    if pos > last and isinstance(
+        req.finished_reason, (FINISH_MATCHED_STR, FINISHED_MATCHED_REGEX)
+    ):
+        # a stop string inside an accepted run: the fold read the open span past the
+        # cut, so score it through the trimmed tokens, or the span they closed
+        trimmed = slice_probe_chunks(
+            req.probe_scores, num_output_tokens - 1, req.probe_scores_len, row.shape[1]
+        )
+        row = last_finite_rows(np.concatenate((trimmed, row)))
+    elif pos != last:
+        return None
+    if not bool(np.isfinite(row).any()):
+        return None
+    return row
+
+
+def last_finite_rows(rows: np.ndarray) -> np.ndarray:
+    """``[1, P]``: per column, the last finite value of ``rows [N, P]``, else NaN."""
+    finite = np.isfinite(rows)
+    at = rows.shape[0] - 1 - np.argmax(finite[::-1], axis=0)
+    out = rows[at, np.arange(rows.shape[1])]
+    return np.where(finite.any(axis=0), out, np.nan).astype(np.float32)[None]
 
 def _merge_prompt_max(req: Req, reduced: np.ndarray) -> None:
     if not req.prompt_probe_scores:

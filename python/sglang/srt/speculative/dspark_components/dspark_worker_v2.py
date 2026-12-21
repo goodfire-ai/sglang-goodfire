@@ -1343,6 +1343,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 commit_lens=accept.commit_lens,
                 mamba_track_indices=mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
+                reqs=batch.reqs,
             )
 
         relay = self._future_relay_in_graph(

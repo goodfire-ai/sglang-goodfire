@@ -251,6 +251,9 @@ class LogitsProcessorOutput:
     # row count in probe_aggregated and logical prompt rows collapsed into row 0.
     probe_extend_row_lens: Optional[List[int]] = None
     probe_extend_reduced_prompt_counts: Optional[List[int]] = None
+    # [#req, P] score of the span each request has open after this forward (version
+    # 2 span rules), for the end of the request; None when none can be open.
+    probe_open_rows: Optional[torch.Tensor] = None
     # Post-prefill fold states [K, state_width] relayed from the last PP stage
     # to earlier PP stages during PD prefill.
     probe_final_states: Optional[torch.Tensor] = None

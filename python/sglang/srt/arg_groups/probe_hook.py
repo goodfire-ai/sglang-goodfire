@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.environ import envs
+
+logger = logging.getLogger(__name__)
+
+# Logged once at startup when probes are loaded.
+UNGUARDED_ENGINE_WARNING = (
+    "Probe monitors are loaded, but this server applies no monitor rules and "
+    "blocks nothing. Serve it behind a gateway that uses goodfire-monitor with "
+    "monitor rules, and keep this engine port private."
+)
 
 # Speculative workers that fold the committed rows of each chain verify.
 PROBE_SPECULATIVE_ALGORITHMS = ("DSPARK", "DFLASH")
@@ -23,6 +33,7 @@ def check_probe_server_args(server_args: Any) -> None:
             + "; ".join(unsupported)
             + ". Launch without them."
         )
+    logger.warning(UNGUARDED_ENGINE_WARNING)
 
 
 def _check_monitor_config(cfg: Any) -> None:

@@ -620,6 +620,10 @@ class Req(ReqDllmMixin):
         self.prompt_probe_scores_len: int = 0
         self.probe_scores: List[np.ndarray] = []
         self.probe_scores_len: int = 0
+        # (position, [1, P]) score of the span open before position: that
+        # position's row if the request ends there.
+        self.probe_open_row: Optional[tuple] = None
+        self.probe_open_row_sent = False
         self.probe_identity: Optional[ProbeIdentity] = None
 
         # Extra key for caller-defined request classification.

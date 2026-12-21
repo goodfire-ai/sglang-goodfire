@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import msgspec
 import torch
@@ -69,9 +69,11 @@ def fold_probe_scores_after_verify(
     commit_lens: torch.Tensor,
     mamba_track_indices: Optional[torch.Tensor] = None,
     mamba_steps_to_track: Optional[torch.Tensor] = None,
+    reqs: Optional[Sequence[Any]] = None,
 ) -> None:
     """Fold a chain verify's committed rows; speculative workers call it before
-    publishing, which can free a finished request's pool row."""
+    publishing, which can free a finished request's pool row. ``reqs`` are the
+    batch's requests, whose length budgets cap where the open span is read."""
     from sglang.srt.runtime_context import get_parallel
 
     manager = model_runner.probe_aggregation_manager
@@ -87,7 +89,25 @@ def fold_probe_scores_after_verify(
         dp_attention=get_parallel().attn_dp_enabled,
         mamba_track_indices=mamba_track_indices,
         mamba_steps_to_track=mamba_steps_to_track,
+        fold_caps=None if reqs is None else probe_fold_caps(reqs),
     )
+
+
+# a request with no length budget
+_NO_FOLD_CAP = 1 << 62
+
+
+def probe_fold_caps(reqs: Sequence[Any]) -> list[int]:
+    """Per request, the folded length at which its length budget ends: prompt plus
+    ``max_new_tokens - 1`` output positions (the last output token is never folded).
+    A verify run that accepts tokens past it reads the open span there."""
+    caps = []
+    for req in reqs:
+        max_new = req.sampling_params.max_new_tokens
+        caps.append(
+            _NO_FOLD_CAP if max_new is None else len(req.origin_input_ids) + max_new - 1
+        )
+    return caps
 
 
 class ProbePrefixScores(msgspec.Struct, frozen=True, kw_only=True):
@@ -192,6 +212,8 @@ class ProbeAggregationManager:
         )
         self._slot_lengths[self._discard_req_idx] = 0
         self._state = probe_set.initial_state(self.pool_size + 1)
+        # span probes: the end of a request scores the span it left open
+        self._open_spans = bool(getattr(probe_set, "scores_open_spans", False))
         self._initial_state = probe_set.initial_state(1)
         self._use_cuda_graph = bool(use_cuda_graph)
         self._graph_buckets: tuple[int, ...] = _PROBE_GRAPH_BUCKETS
@@ -316,8 +338,12 @@ class ProbeAggregationManager:
         prefix_scores = None
         extend_row_lens = None
         extend_reduced_counts = None
+        open_rows = None
         if forward_mode.is_decode():
             aggregated = self._fold_decode(scores, forward_batch)
+            if self._open_spans:
+                width = self._probe_set.output_width
+                aggregated, open_rows = aggregated[:, :width].contiguous(), aggregated[:, width:]
         elif forward_mode.is_extend():
             # Load O(1) prefix checkpoints into active state; gather scalar
             # prompt scores only for requests that ask for them.
@@ -333,6 +359,24 @@ class ProbeAggregationManager:
         logits_output.probe_prefix_scores = prefix_scores
         logits_output.probe_extend_row_lens = extend_row_lens
         logits_output.probe_extend_reduced_prompt_counts = extend_reduced_counts
+        logits_output.probe_open_rows = (
+            open_rows
+            if open_rows is not None
+            else self._open_rows(forward_batch.req_pool_indices[: forward_batch.batch_size])
+        )
+
+    def _open_rows(self, req_slots: torch.Tensor) -> Optional[torch.Tensor]:
+        """``[B, P]`` score of the span each request has open after this forward,
+        the row of its next token should the request end there; None when no
+        probe can leave one open."""
+        if not self._open_spans:
+            return None
+        return self._score_open_spans(self._state.index_select(0, req_slots.to(torch.int64)))
+
+    def _score_open_spans(self, states: torch.Tensor) -> torch.Tensor:
+        import goodfire_inference
+
+        return goodfire_inference.probe_score_open_spans(self._probe_set, states)
 
     def _fold_extend(
         self, scores: torch.Tensor, forward_batch: ForwardBatch
@@ -631,6 +675,9 @@ class ProbeAggregationManager:
                 prefix_lens=seq_lens64,
                 last_token_ids=input_ids,
             )
+        if self._open_spans:
+            # one row per request: the open-span scores ride the graph as extra columns
+            return torch.cat((aggregated, self._score_open_spans(new_state)), dim=1)
         return aggregated
 
     def _load_prefix_checkpoints(
@@ -851,6 +898,8 @@ class ProbeAggregationManager:
         if has_mamba_track:
             inputs["mamba_track_indices"] = (torch.full((bucket_b,), DISCARD_CKPT_SLOT, dtype=torch.int64, device=dev), DISCARD_CKPT_SLOT)
             inputs["mamba_steps_to_track"] = (torch.full((bucket_b,), -1, dtype=torch.int64, device=dev), -1)
+        if self._open_spans:
+            inputs["open_lens"] = (torch.zeros((bucket_b,), dtype=torch.int64, device=dev), 0)
 
         cu_seqlens = torch.arange(0, (bucket_b + 1) * stride, stride, dtype=torch.int32, device=dev)
         row_base = torch.arange(bucket_b, dtype=torch.int64, device=dev) * stride
@@ -871,6 +920,7 @@ class ProbeAggregationManager:
                 mamba_steps_to_track=bufs.get("mamba_steps_to_track"),
                 cu_seqlens=cu_seqlens,
                 row_base=row_base,
+                open_lens=bufs.get("open_lens"),
                 allow_discard_rows=True,
             ),
         )
@@ -887,10 +937,16 @@ class ProbeAggregationManager:
         dp_attention: bool,
         mamba_track_indices: Optional[torch.Tensor] = None,
         mamba_steps_to_track: Optional[torch.Tensor] = None,
+        fold_caps: Optional[Sequence[int]] = None,
     ) -> None:
         """Fold the first ``commit_lens[b]`` rows of each ``[B, stride]`` verify block,
-        exporting any crossed checkpoint inline via ``checkpoint_rows`` + ``fold_lengths``."""
+        exporting any crossed checkpoint inline via ``checkpoint_rows`` + ``fold_lengths``.
+
+        The open span is read after ``min(commit_lens[b], fold_caps[b] - prefix_lens[b])``
+        rows: a run accepted past the length budget leaves tokens the request drops,
+        and the end of the request reads the span before them."""
         batch, stride = (int(size) for size in verify_tokens.shape)
+        open_lens = self._verify_open_lens(batch, prefix_lens, commit_lens, fold_caps)
         scores = _strip_score_padding(
             scores=logits_output.probe_scores,
             rows=batch * stride,
@@ -923,7 +979,9 @@ class ProbeAggregationManager:
                     commit_lens=commit_lens,
                     mamba_track_indices=mamba_track_indices,
                     mamba_steps_to_track=mamba_steps_to_track,
+                    open_lens=open_lens,
                 )
+                self._split_verify_output(logits_output, batch, stride)
                 return
 
         logits_output.probe_aggregated = self._run_verify_body(
@@ -935,8 +993,46 @@ class ProbeAggregationManager:
             commit_lens=commit_lens,
             mamba_track_indices=mamba_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
+            open_lens=open_lens,
             allow_discard_rows=False,
         )
+        self._split_verify_output(logits_output, batch, stride)
+
+    def _verify_open_lens(
+        self,
+        batch: int,
+        prefix_lens: torch.Tensor,
+        commit_lens: torch.Tensor,
+        fold_caps: Optional[Sequence[int]],
+    ) -> Optional[torch.Tensor]:
+        """``[B]`` committed rows after which each request's open span is read."""
+        if not self._open_spans:
+            return None
+        commit = commit_lens[:batch].to(torch.int64)
+        if fold_caps is None:
+            return commit
+        caps = list(fold_caps)[:batch]
+        caps += [_NO_FOLD_CAP] * (batch - len(caps))
+        caps_dev = (
+            torch.tensor(caps, dtype=torch.int64)
+            .pin_memory()
+            .to(self.device, non_blocking=True)
+        )
+        budget = (caps_dev - prefix_lens[:batch].to(torch.int64)).clamp(min=1)
+        return torch.minimum(budget, commit)
+
+    def _split_verify_output(
+        self, logits_output: LogitsProcessorOutput, batch: int, stride: int
+    ) -> None:
+        """With open spans the verify body returns ``[rows, 2P]``: the folded rows,
+        then each request's open-span row repeated over its block."""
+        if not self._open_spans:
+            logits_output.probe_open_rows = None
+            return
+        width = self._probe_set.output_width
+        out = logits_output.probe_aggregated
+        logits_output.probe_aggregated = out[:, :width].contiguous()
+        logits_output.probe_open_rows = out[0 : batch * stride : stride, width:].contiguous()
 
     def _run_verify_body(
         self,
@@ -951,6 +1047,7 @@ class ProbeAggregationManager:
         mamba_steps_to_track: Optional[torch.Tensor],
         cu_seqlens: Optional[torch.Tensor] = None,
         row_base: Optional[torch.Tensor] = None,
+        open_lens: Optional[torch.Tensor] = None,
         allow_discard_rows: bool = False,
     ) -> torch.Tensor:
         batch, stride = (int(size) for size in verify_tokens.shape)
@@ -1017,6 +1114,17 @@ class ProbeAggregationManager:
                     pure_crossed, row_base + pure_step, -1
                 )
 
+        # the open-span state rides the same fold as extra checkpoint rows
+        fold_ckpt_rows = checkpoint_rows
+        num_ckpts = 0 if checkpoint_rows is None else int(checkpoint_rows.numel())
+        if open_lens is not None:
+            open_lens64 = open_lens.to(torch.int64)
+            open_rows = torch.where(open_lens64 > 0, row_base + open_lens64 - 1, -1)
+            fold_ckpt_rows = (
+                open_rows
+                if checkpoint_rows is None
+                else torch.cat((checkpoint_rows, open_rows))
+            )
         aggregated, new_state, checkpoints = self._fold_with_checkpoints(
             scores=scores,
             req_pool_indices=req_pool_indices,
@@ -1024,9 +1132,13 @@ class ProbeAggregationManager:
             prefix_lens=prefix_lens,
             input_ids=flat_tokens,
             fold_lens=commit_lens,
-            checkpoint_rows=checkpoint_rows,
+            checkpoint_rows=fold_ckpt_rows,
             allow_discard_rows=allow_discard_rows,
         )
+        open_states = None
+        if open_lens is not None:
+            open_states = checkpoints[num_ckpts:]
+            checkpoints = checkpoints[:num_ckpts]
         self.slot_scores.write(
             slots=committed_slots,
             scores=aggregated,
@@ -1103,6 +1215,10 @@ class ProbeAggregationManager:
                     last_token_ids=ckpt_tokens,
                 )
 
+        if open_states is not None:
+            # one open row per request, repeated over its block to share the rows
+            opened = self._score_open_spans(open_states).repeat_interleave(stride, dim=0)
+            return torch.cat((aggregated, opened), dim=1)
         return aggregated
 
     def _fold_with_checkpoints(
